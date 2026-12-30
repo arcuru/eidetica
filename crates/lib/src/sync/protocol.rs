@@ -653,7 +653,9 @@ pub enum SyncRequest {
     Handshake(HandshakeRequest),
     /// Unified tree sync request (handles both bootstrap and incremental)
     SyncTree(SyncTreeRequest),
-    /// Send entries for synchronization (backward compatibility)
+    /// Push entries for ingestion under the v4 receipt contract.
+    // Reject the legacy tag at decoding, even when a sender skips the handshake.
+    #[serde(rename = "SendEntriesV4")]
     SendEntries(Vec<Entry>),
     /// Read an authorized snapshot without joining the tree or setting up a return route.
     PassiveRead {
@@ -692,14 +694,25 @@ pub enum SyncResponse {
         /// Human-readable rejection detail
         message: String,
     },
-    /// Acknowledgment that entries were received successfully
+    /// Successful `SendEntries` ingestion of zero or one entry, not a verification claim.
     Ack,
-    /// Number of entries received (for multiple entries)
+    /// Successful `SendEntries` ingestion of the entire batch when it has multiple entries.
+    /// Includes duplicates; not a count of new or Verified entries.
     Count(usize),
     /// Error response
     Error(String),
     /// Missing entries and frontier from a passive read's authorized snapshot.
     PassiveRead(IncrementalResponse),
+}
+
+impl SyncResponse {
+    pub(crate) fn entries_ingested(count: usize) -> Self {
+        if count <= 1 {
+            Self::Ack
+        } else {
+            Self::Count(count)
+        }
+    }
 }
 
 /// Current protocol version - 0 indicates unstable.
@@ -709,7 +722,8 @@ pub enum SyncResponse {
 /// serialized type in this protocol (handshake, sync requests/responses) is a
 /// version bump, not a backward-compatible addition. See
 /// [`crate::instance::WriteSource`] for the same rule on the service wire.
-pub const PROTOCOL_VERSION: u32 = 3;
+// v4 changes the push wire tag and requires receipts for whole-request ingestion.
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Context information about the incoming request.
 ///

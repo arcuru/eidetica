@@ -203,6 +203,42 @@ async fn route_preference_ticket_and_known_peer_pull() -> Result<()> {
     assert!(matches!(err, Error::Sync(e) if matches!(*e, SyncError::ConnectionFailed { .. })));
     assert_eq!(log.take(), [("iroh", "handshake")]);
 
+    // A one-off recovery can use a learned route without opting it in.
+    let configured = Address::http("configured");
+    sync.add_peer_address(&peer, configured.clone()).await?;
+    let addresses = sync.get_peer_addresses(&peer, None).await?;
+    let outbound = async || {
+        let txn = sync.sync_tree.new_transaction().await?;
+        PeerManager::new(&txn).outbound_addresses(&peer).await
+    };
+    let eligible = outbound().await?;
+    assert!(eligible.contains(&configured));
+    assert!(!eligible.contains(&http));
+
+    sync.sync_tree_with_peer_over_http_as(&peer, &http.address, tree, None)
+        .await?;
+    assert_eq!(log.take(), [("http", "handshake"), ("http", "tree")]);
+    assert_eq!(sync.get_peer_addresses(&peer, None).await?, addresses);
+    assert_eq!(outbound().await?, eligible);
+
+    let err = sync
+        .sync_tree_with_peer_over_http_as(&peer, "tree-refused", tree, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Sync(e) if matches!(*e, SyncError::SyncProtocolError(_))));
+    assert_eq!(log.take(), [("http", "handshake"), ("http", "tree")]);
+    assert_eq!(sync.get_peer_addresses(&peer, None).await?, addresses);
+    assert_eq!(outbound().await?, eligible);
+
+    let err = sync
+        .sync_tree_with_peer_over_http_as(&client.id(), &http.address, tree, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Sync(e) if matches!(*e, SyncError::HandshakeFailed(_))));
+    assert_eq!(log.take(), [("http", "handshake")]);
+    assert_eq!(outbound().await?, eligible);
+    assert!(sync.remove_peer_address(&peer, &configured).await?);
+
     // Explicitly re-adding a mixed-list address opts it in without duplication.
     assert!(sync.remove_peer_address(&peer, &iroh).await?);
     sync.register_sync_peer(SyncPeerInfo {

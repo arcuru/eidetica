@@ -10,12 +10,13 @@ use super::{
     account_sync_manager::AccountSyncManager,
     background::SyncCommand,
     operation::SyncOperation,
+    outbound::validate_send_entries_receipt,
     peer_manager::PeerManager,
     peer_types,
     protocol::{self, SyncRequest, SyncRequestAuth, SyncResponse, SyncTreeRequest},
 };
 use crate::{
-    Database, Entry, Result,
+    Database, Entry, Error, Result, Snapshot,
     auth::Permission,
     auth::crypto::{PrivateKey, PublicKey},
     crdt::Doc,
@@ -24,14 +25,42 @@ use crate::{
 
 use super::utils::collect_ancestors_to_send;
 
+pub(super) fn validate_bootstrap_response_tree(
+    requested: &ID,
+    response: &protocol::BootstrapResponse,
+) -> Result<()> {
+    // Check the locally derived CID as well as the envelope. Cross-algorithm
+    // bootstrap is unsupported without multi-CID-per-entry storage.
+    if &response.tree_id != requested
+        || !response.root_entry.is_root()
+        || &response.root_entry.id() != requested
+    {
+        return Err(SyncError::InvalidEntry(
+            "bootstrap response does not contain the requested root".into(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+pub(super) fn validate_incremental_response_tree(
+    requested: &ID,
+    response: &protocol::IncrementalResponse,
+) -> Result<()> {
+    if &response.tree_id != requested {
+        return Err(SyncError::InvalidEntry("incremental response for another tree".into()).into());
+    }
+    Ok(())
+}
+
 impl Sync {
     // === Core Sync Methods ===
 
     /// Synchronize a specific tree with a peer using bidirectional sync.
     ///
     /// This is the main synchronization method that implements tip exchange
-    /// and bidirectional entry transfer to keep trees in sync between peers.
-    /// It performs both pull (fetch missing entries) and push (send our entries).
+    /// to fetch missing entries. It may send entries back for public databases
+    /// or when the recipient proves its device key and has Read at our current cut.
     ///
     /// # Arguments
     /// * `peer_pubkey` - The public key of the peer to sync with
@@ -51,6 +80,10 @@ impl Sync {
     /// key, which is right when the device itself holds the access (directly or
     /// through a delegated tree). A database that instead granted a *user* key —
     /// the usual outcome of bootstrapping with one — needs that key here.
+    ///
+    /// If the engine returns [`SyncError::RequestOverloaded`], retry with
+    /// backoff. A pull may already have completed if it was the reverse send
+    /// that was rejected. Dependency failures can carry overload inside [`SyncError::PartialSync`].
     #[tracing::instrument(skip_all, fields(peer = %peer_pubkey, tree = %tree_id))]
     pub async fn sync_tree_with_peer_as(
         &self,
@@ -63,6 +96,45 @@ impl Sync {
 
         let result = self
             .sync_tree_with_peer_as_in_operation(peer_pubkey, tree_id, signing_key, &mut operation)
+            .instrument(span)
+            .await;
+        operation.finish(&result);
+        result
+    }
+
+    /// Synchronize a tree using one caller-supplied HTTP(S) origin, for example
+    /// to recover a history larger than Iroh's response limit.
+    ///
+    /// The handshake must prove `peer_pubkey` before any tree request. Use a
+    /// trusted HTTPS origin or a separately protected link: a peer handshake
+    /// does not make plaintext HTTP confidential or bind its subsequent requests.
+    /// The tree and its dependencies use only this origin, without changing
+    /// stored routes or their eligibility for automatic selection. As with
+    /// ordinary sync, this can record the tree relationship and send public
+    /// entries back, but HTTP cannot send protected entries back.
+    ///
+    /// See [`Self::sync_tree_with_peer_as`] for signing-key selection.
+    #[tracing::instrument(skip_all, fields(peer = %peer_pubkey, tree = %tree_id))]
+    pub async fn sync_tree_with_peer_over_http_as(
+        &self,
+        peer_pubkey: &PublicKey,
+        origin: &str,
+        tree_id: &ID,
+        signing_key: Option<&PrivateKey>,
+    ) -> Result<()> {
+        let address = Address::http(origin);
+        let mut operation = SyncOperation::new("sync_tree_http");
+        let span = operation.span();
+        let result = self
+            .with_selected_address(
+                &[address],
+                peer_pubkey,
+                &mut operation,
+                |address| async move {
+                    self.sync_tree_with_peer_at(&address, peer_pubkey, tree_id, signing_key, None)
+                        .await
+                },
+            )
             .instrument(span)
             .await;
         operation.finish(&result);
@@ -210,10 +282,10 @@ impl Sync {
                 span: tracing::Span::current(),
                 address: address.clone(),
                 request: Box::new(request),
+                recipient: None,
                 response: tx,
             })
-            .await
-            .map_err(|e| SyncError::CommandSendError(e.to_string()))?;
+            .await?;
 
         let response = rx
             .await
@@ -221,20 +293,20 @@ impl Sync {
 
         let report = match response {
             SyncResponse::Bootstrap(bootstrap_response) => {
-                self.handle_bootstrap_response(bootstrap_response).await?
-            }
-            SyncResponse::Incremental(incremental_response) if bounds.is_some() => {
-                // A bounded pull cannot push unrelated/newer local tips back
-                // through the full-replica bidirectional path.
-                self.store_received_entries(
-                    &incremental_response.tree_id,
-                    incremental_response.missing_entries,
-                )
-                .await?
+                self.handle_bootstrap_response(tree_id, bootstrap_response)
+                    .await?
             }
             SyncResponse::Incremental(incremental_response) => {
-                self.handle_incremental_response(incremental_response, address)
-                    .await?
+                validate_incremental_response_tree(tree_id, &incremental_response)?;
+                if bounds.is_some() {
+                    // A bounded pull cannot push unrelated/newer local tips back
+                    // through the full-replica bidirectional path.
+                    self.store_received_entries(tree_id, incremental_response.missing_entries)
+                        .await?
+                } else {
+                    self.handle_incremental_response(incremental_response, address, peer_pubkey)
+                        .await?
+                }
             }
             SyncResponse::Error(msg) => {
                 return Err(SyncError::SyncProtocolError(format!("Sync error: {msg}")).into());
@@ -259,24 +331,11 @@ impl Sync {
     /// Handle bootstrap response by storing root and all entries
     pub(super) async fn handle_bootstrap_response(
         &self,
+        requested: &ID,
         response: protocol::BootstrapResponse,
     ) -> Result<crate::database::VerifyReport> {
+        validate_bootstrap_response_tree(requested, &response)?;
         tracing::info!(tree_id = %response.tree_id, "Processing bootstrap response");
-
-        // Integrity check: the root entry's content must hash to the declared
-        // tree_id. Rejects peers serving substituted content. A mismatch here
-        // also covers the cross-algorithm bootstrap case (e.g. a SHA-256 tree
-        // advertised to a BLAKE3-default node) — those are unsupported until
-        // the backend gains multi-CID-per-entry storage, so failing loudly is
-        // better than silently re-keying the DAG under the wrong algorithm.
-        let derived = response.root_entry.id();
-        if derived != response.tree_id {
-            return Err(SyncError::InvalidEntry(format!(
-                "root entry content hashes to {} but bootstrap response declares tree_id {}",
-                derived, response.tree_id
-            ))
-            .into());
-        }
 
         // Combine root entry with all other entries into a single batch
         let mut all_entries = Vec::with_capacity(1 + response.all_entries.len());
@@ -297,6 +356,7 @@ impl Sync {
         &self,
         response: protocol::IncrementalResponse,
         peer_address: &peer_types::Address,
+        recipient: &PublicKey,
     ) -> Result<crate::database::VerifyReport> {
         tracing::debug!(tree_id = %response.tree_id, "Processing incremental response");
 
@@ -341,6 +401,7 @@ impl Sync {
                 // Send these entries back to server
                 self.send_missing_entries_to_peer(
                     peer_address,
+                    recipient,
                     &response.tree_id,
                     entries_for_server,
                 )
@@ -356,6 +417,7 @@ impl Sync {
     async fn send_missing_entries_to_peer(
         &self,
         peer_address: &peer_types::Address,
+        recipient: &PublicKey,
         tree_id: &ID,
         entries: Vec<Entry>,
     ) -> Result<()> {
@@ -369,7 +431,8 @@ impl Sync {
             "Sending missing entries back to peer for bidirectional sync"
         );
 
-        let request = protocol::SyncRequest::SendEntries(entries);
+        let count = entries.len();
+        let request = SyncRequest::SendEntries(entries);
 
         // Send via command channel
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -380,30 +443,34 @@ impl Sync {
                 span: tracing::Span::current(),
                 address: peer_address.clone(),
                 request: Box::new(request),
+                recipient: Some(recipient.clone()),
                 response: tx,
             })
-            .await
-            .map_err(|e| SyncError::CommandSendError(e.to_string()))?;
+            .await?;
 
-        // Wait for acknowledgment
-        let response = rx
+        // A successful pull need not imply a reverse grant or a confidential
+        // channel to a device. Suppressing that send does not undo the pull.
+        let response = match rx
             .await
-            .map_err(|e| SyncError::Network(format!("Response channel error: {e}")))??;
+            .map_err(|e| SyncError::Network(format!("Response channel error: {e}")))?
+        {
+            Err(Error::Sync(e))
+                if matches!(
+                    *e,
+                    SyncError::PermissionDenied(_)
+                        | SyncError::AuthenticationFailed(_)
+                        | SyncError::RecipientProofUnsupported { .. }
+                ) =>
+            {
+                tracing::debug!(tree_id = %tree_id, "Skipping unauthorized incremental reverse send");
+                return Ok(());
+            }
+            result => result?,
+        };
 
-        match response {
-            protocol::SyncResponse::Ack | protocol::SyncResponse::Count(_) => {
-                tracing::debug!(tree_id = %tree_id, "Server acknowledged receipt of missing entries");
-                Ok(())
-            }
-            protocol::SyncResponse::Error(e) => {
-                Err(SyncError::Network(format!("Server error receiving entries: {e}")).into())
-            }
-            _ => Err(SyncError::UnexpectedResponse {
-                expected: "Ack or Count",
-                actual: format!("{response:?}"),
-            }
-            .into()),
-        }
+        validate_send_entries_receipt(response, count)?;
+        tracing::debug!(tree_id = %tree_id, "Server acknowledged receipt of missing entries");
+        Ok(())
     }
 
     /// Validate and store received entries from a peer, firing remote write callbacks.
@@ -431,50 +498,35 @@ impl Sync {
 
     /// Send a batch of entries to a sync peer (async version).
     ///
+    /// Checks the peer's handshake and protocol version before sending entries.
+    ///
     /// # Arguments
-    /// * `entries` - Locally held, Verified entries to send. The entire batch
-    ///   is rechecked immediately before transport submission.
+    /// * `entries` - Locally held, Verified entries from publicly readable databases.
+    ///   An address alone cannot authorize private data; use
+    ///   [`Self::send_entries_to_peer`] with the known device instead.
     /// * `address` - The address of the peer to send to
     ///
     /// # Returns
     /// A Result indicating whether the entries were successfully acknowledged.
+    /// [`SyncError::RequestOverloaded`] means the engine did not start the send;
+    /// the caller can retry with backoff.
     pub async fn send_entries(
         &self,
         entries: impl AsRef<[Entry]>,
         address: &Address,
     ) -> Result<()> {
-        let entries_vec = entries.as_ref().to_vec();
-        let request = SyncRequest::SendEntries(entries_vec);
+        let entries = entries.as_ref();
+        let count = entries.len();
+        let request = SyncRequest::SendEntries(entries.to_vec());
         let response = self.send_request(&request, address).await?;
-
-        match response {
-            SyncResponse::Ack | SyncResponse::Count(_) => Ok(()),
-            SyncResponse::Error(msg) => Err(SyncError::SyncProtocolError(format!(
-                "Peer {} returned error: {}",
-                address.address, msg
-            ))
-            .into()),
-            _ => Err(SyncError::UnexpectedResponse {
-                expected: "Ack or Count",
-                actual: format!("{response:?}"),
-            }
-            .into()),
-        }
+        validate_send_entries_receipt(response, count)
     }
 
     /// Send specific entries to a peer via the background sync engine.
     ///
-    /// This method queues entries for direct transmission without duplicate filtering.
-    /// The caller is responsible for determining which entries should be sent.
-    ///
-    /// # Duplicate Prevention Architecture
-    ///
-    /// Eidetica uses **smart duplicate prevention** in the background sync engine:
-    /// - **Database sync** (`SyncWithPeer` command): Uses tip comparison for semantic filtering
-    /// - **Direct send** (this method): Trusts caller to provide appropriate entries
-    ///
-    /// For automatic duplicate prevention, use tree-based sync relationships instead
-    /// of calling this method directly.
+    /// Pending IDs share the bounded sync-on-commit queue and are coalesced by
+    /// peer and database. Admission does not wait for the engine or compare
+    /// remote tips. The engine reloads entries from local storage before sending.
     ///
     /// # Arguments
     /// * `peer_id` - The peer ID to send to
@@ -482,25 +534,20 @@ impl Sync {
     ///   not acknowledgment: the send/retry path rechecks local verification.
     ///
     /// # Returns
-    /// A Result indicating whether the command was successfully queued for background processing.
+    /// An error if sync has not started or queue admission is closed. Oversize
+    /// entries and capacity overflow are reported by [`Self::flush`]; an
+    /// authorized recipient can pull to recover missed pushes.
     pub async fn send_entries_to_peer(&self, peer_id: &PeerId, entries: Vec<Entry>) -> Result<()> {
         self.background_tx
             .get()
-            .ok_or(SyncError::NoTransportEnabled)?
-            .send(SyncCommand::SendEntries {
-                peer: peer_id.clone(),
-                entries,
-            })
-            .await
-            .map_err(|e| SyncError::CommandSendError(e.to_string()))?;
+            .ok_or(SyncError::NoTransportEnabled)?;
+        self.queue.enqueue_entries(peer_id, &entries)?;
         Ok(())
     }
 
     /// Queue an entry for sync to a peer (non-blocking, for use in callbacks).
     ///
-    /// This method is designed for use in write callbacks where async operations
-    /// are not possible. It uses try_send to avoid blocking, and logs errors
-    /// rather than failing the callback.
+    /// This method does not wait for network I/O or a free queue slot.
     ///
     /// # Arguments
     /// * `peer_pubkey` - The public key of the peer to sync with
@@ -508,8 +555,8 @@ impl Sync {
     /// * `tree_id` - The tree ID where the entry belongs
     ///
     /// # Returns
-    /// Ok(()) if the entry was successfully queued.
-    /// Only returns Err if transport is not enabled.
+    /// Returns an error if sync has not started or no longer accepts queued work.
+    /// Capacity overflow is recorded for the next flush, not returned here.
     pub fn queue_entry_for_sync(
         &self,
         peer_id: &PeerId,
@@ -523,7 +570,7 @@ impl Sync {
 
         // Add to queue - BackgroundSync will process and send
         self.queue
-            .enqueue(peer_id, entry_id.clone(), tree_id.clone());
+            .enqueue(peer_id, entry_id.clone(), tree_id.clone())?;
 
         Ok(())
     }
@@ -594,15 +641,15 @@ impl Sync {
             .require_local_engine()?
             .verified_snapshot(tree_id)
             .await?;
+        let empty = Snapshot::EMPTY;
         for peer in peers {
-            let cursor = cursors.entry((peer.clone(), tree_id.clone())).or_default();
+            let scope = (peer.clone(), tree_id.clone());
+            let cursor = cursors.get(&scope).unwrap_or(&empty);
             let new_ids = database.ids_added(cursor, &latest).await?;
-            for entry_id in new_ids {
-                self.queue_entry_for_sync(&peer, &entry_id, tree_id)?;
-            }
-            // Queued, not acknowledged. Send failures use the retry queue; a
-            // process restart recovers with periodic Verified DAG comparison.
-            *cursor = latest.clone();
+            self.queue.enqueue_batch(&peer, tree_id, new_ids)?;
+            // Queued, not acknowledged. A recipient can pull to repair gaps
+            // after queue overflow, terminal failure or restart.
+            cursors.insert(scope, latest.clone());
         }
 
         Ok(())
@@ -651,10 +698,10 @@ impl Sync {
                 span: tracing::Span::current(),
                 address: address.clone(),
                 request: Box::new(request.clone()),
+                recipient: None,
                 response: tx,
             })
-            .await
-            .map_err(|e| SyncError::CommandSendError(e.to_string()))?;
+            .await?;
 
         rx.await
             .map_err(|e| SyncError::Network(format!("Response channel error: {e}")))?
@@ -962,6 +1009,7 @@ impl Sync {
                 span: tracing::Span::current(),
                 address: address.clone(),
                 request: Box::new(request),
+                recipient: None,
                 response: tx,
             })
             .await
@@ -979,16 +1027,7 @@ impl Sync {
             SyncResponse::Bootstrap(bootstrap_response) => {
                 info!(peer = %peer_pubkey, tree = %tree_id, entry_count = bootstrap_response.all_entries.len() + 1, "Received bootstrap response");
 
-                // Neither the envelope nor the root may substitute another tree.
-                if bootstrap_response.tree_id != tree_id
-                    || !bootstrap_response.root_entry.is_root()
-                    || bootstrap_response.root_entry.id() != tree_id
-                {
-                    return Err(SyncError::InvalidEntry(
-                        "bootstrap response does not contain the requested root".to_string(),
-                    )
-                    .into());
-                }
+                validate_bootstrap_response_tree(&tree_id, &bootstrap_response)?;
                 let mut all_entries = Vec::with_capacity(1 + bootstrap_response.all_entries.len());
                 all_entries.push(bootstrap_response.root_entry);
                 all_entries.extend(bootstrap_response.all_entries);
@@ -1013,8 +1052,6 @@ impl Sync {
                     .into());
                 }
                 info!(peer = %peer_pubkey, tree = %tree_id, missing_count = incremental_response.missing_entries.len(), "Received incremental sync response");
-                // The response handler stores into, and sends back from, the
-                // tree the response names; it must be the one requested.
                 if incremental_response.tree_id != tree_id {
                     return Err(SyncError::SyncProtocolError(format!(
                         "incremental response for tree {} does not match requested tree {tree_id}",
@@ -1033,7 +1070,7 @@ impl Sync {
                     signing_key,
                 )
                 .await?;
-                self.handle_incremental_response(incremental_response, address)
+                self.handle_incremental_response(incremental_response, address, peer_pubkey)
                     .await?;
 
                 debug!(peer = %peer_pubkey, tree = %tree_id, "Incremental sync completed");
@@ -1184,8 +1221,9 @@ impl Sync {
     /// 1. Retries all entries in the retry queue (ignoring backoff timers)
     /// 2. Processes all entries in the sync queue (batched by peer)
     ///
-    /// When this method returns, all pending sync work has been attempted.
-    /// This is useful to eensuree that all pending pushes have completed.
+    /// This covers work pending when the engine processes the command. It reports
+    /// discarded work not yet reported to a caller as well as failed attempts.
+    /// Cancelling the wait does not acknowledge terminal discards.
     ///
     /// # Returns
     /// `Ok(())` if all operations completed successfully, or an error
@@ -1197,11 +1235,11 @@ impl Sync {
             .get()
             .ok_or(SyncError::NoTransportEnabled)?
             .send(SyncCommand::Flush { response: tx })
-            .await
-            .map_err(|e| SyncError::CommandSendError(e.to_string()))?;
+            .await?;
 
         rx.await
             .map_err(|e| SyncError::Network(format!("Response channel error: {e}")))?
+            .into_result()
     }
 
     /// Addresses eligible for automatic outbound selection to `peer_pubkey`.
@@ -1273,6 +1311,484 @@ impl Sync {
         )
         .await?;
         Ok((address, peer))
+    }
+}
+
+#[cfg(test)]
+mod response_tree_tests {
+    use super::*;
+    use protocol::{BootstrapResponse, IncrementalResponse};
+
+    #[test]
+    fn bootstrap_response_requires_requested_root() -> Result<()> {
+        // Unsigned metadata-only fixtures exercise tree binding, not ingestion.
+        let root_entry = Entry::root_builder().set_metadata("selected").build()?;
+        let other_root = Entry::root_builder().set_metadata("other").build()?;
+        let requested = root_entry.id();
+        let mut response = BootstrapResponse {
+            tree_id: requested.clone(),
+            root_entry,
+            all_entries: Vec::new(),
+            key_approved: false,
+            granted_permission: None,
+        };
+        validate_bootstrap_response_tree(&requested, &response)?;
+
+        response.root_entry = other_root;
+        assert!(matches!(
+            validate_bootstrap_response_tree(&requested, &response),
+            Err(Error::Sync(e)) if matches!(*e, SyncError::InvalidEntry(_))
+        ));
+
+        // Internal agreement between the envelope and root is not sufficient.
+        response.tree_id = response.root_entry.id();
+        assert!(matches!(
+            validate_bootstrap_response_tree(&requested, &response),
+            Err(Error::Sync(e)) if matches!(*e, SyncError::InvalidEntry(_))
+        ));
+
+        let child = Entry::builder(requested.clone())
+            .add_parent(requested)
+            .build()?;
+        response.tree_id = child.id();
+        response.root_entry = child;
+        assert!(matches!(
+            validate_bootstrap_response_tree(&response.tree_id, &response),
+            Err(Error::Sync(e)) if matches!(*e, SyncError::InvalidEntry(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_response_requires_requested_tree() -> Result<()> {
+        let requested = ID::from_bytes("selected");
+        let mut response = IncrementalResponse {
+            tree_id: requested.clone(),
+            their_tips: Vec::new(),
+            missing_entries: Vec::new(),
+        };
+        validate_incremental_response_tree(&requested, &response)?;
+
+        response.tree_id = ID::from_bytes("other");
+        assert!(matches!(
+            validate_incremental_response_tree(&requested, &response),
+            Err(Error::Sync(e)) if matches!(*e, SyncError::InvalidEntry(_))
+        ));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod reverse_send_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    use crate::{
+        Instance, NewAccount,
+        auth::{AuthKey, crypto::create_challenge_response},
+        backend::database::InMemory,
+        store::DocStore,
+        sync::{
+            handler::SyncHandler,
+            protocol::{
+                BootstrapResponse, HandshakeResponse, IncrementalResponse, PROTOCOL_VERSION,
+                RequestContext,
+            },
+            transports::{SyncTransport, http::HttpTransport},
+        },
+    };
+
+    const LEGACY_RECEIPT_VERSION: u32 = 3;
+
+    struct PublicPushPeer {
+        key: PrivateKey,
+        reply: Mutex<(u32, bool)>,
+        requests: Mutex<Vec<&'static str>>,
+        pull_response: Mutex<Option<SyncResponse>>,
+        sent_entries: Mutex<Vec<ID>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SyncHandler for PublicPushPeer {
+        async fn handle_request(&self, request: &SyncRequest, _: &RequestContext) -> SyncResponse {
+            match request {
+                SyncRequest::Handshake(request) => {
+                    self.requests.lock().unwrap().push("handshake");
+                    let (protocol_version, valid_signature) = *self.reply.lock().unwrap();
+                    SyncResponse::Handshake(HandshakeResponse {
+                        device_id: self.key.public_key(),
+                        public_key: self.key.public_key(),
+                        display_name: None,
+                        protocol_version,
+                        challenge_response: if valid_signature {
+                            create_challenge_response(&request.challenge, &self.key)
+                        } else {
+                            Vec::new()
+                        },
+                        new_challenge: Vec::new(),
+                        available_trees: Vec::new(),
+                    })
+                }
+                SyncRequest::SyncTree(_) => {
+                    self.requests.lock().unwrap().push("pull");
+                    self.pull_response
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .expect("unexpected pull")
+                }
+                SyncRequest::SendEntries(entries) => {
+                    self.requests.lock().unwrap().push("payload");
+                    self.sent_entries
+                        .lock()
+                        .unwrap()
+                        .extend(entries.iter().map(Entry::id));
+                    if self.reply.lock().unwrap().0 == LEGACY_RECEIPT_VERSION {
+                        // Model failed ingestion on v3: a single-entry request still got Ack.
+                        assert_eq!(entries.len(), 1);
+                        return SyncResponse::Ack;
+                    }
+                    SyncResponse::entries_ingested(entries.len())
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_public_send_requires_compatible_handshake() -> Result<()> {
+        let (instance, _) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            NewAccount::passwordless("sender"),
+        )
+        .await?;
+        let sync = Sync::new(instance.clone()).await?;
+        sync.register_transport("http", HttpTransport::builder())
+            .await?;
+        let db = Database::create(&instance, instance.signing_key()?.clone(), Doc::new()).await?;
+        let root = instance.require_local_engine()?.get(db.root_id()).await?;
+        let peer = Arc::new(PublicPushPeer {
+            key: PrivateKey::generate(),
+            reply: Mutex::new((LEGACY_RECEIPT_VERSION, true)),
+            requests: Mutex::default(),
+            pull_response: Mutex::default(),
+            sent_entries: Mutex::default(),
+        });
+        let server = HttpTransport::builder().bind("127.0.0.1:0").build_sync()?;
+        server.start_server(peer.clone()).await?;
+        let address = Address::http(server.get_server_address()?);
+        let expected = peer.key.public_key();
+        let entries = vec![root];
+        let send = |recipient: Option<&PublicKey>| {
+            let recipient = recipient.cloned();
+            let (sync, address, db, entries) = (&sync, &address, &db, &entries);
+            async move {
+                match recipient {
+                    Some(key) => {
+                        sync.send_missing_entries_to_peer(
+                            address,
+                            &key,
+                            db.root_id(),
+                            entries.clone(),
+                        )
+                        .await
+                    }
+                    None => sync.send_entries(entries, address).await,
+                }
+            }
+        };
+        let take_requests = || std::mem::take(&mut *peer.requests.lock().unwrap());
+
+        assert!(
+            matches!(send(None).await, Err(Error::Sync(e)) if matches!(*e, SyncError::PermissionDenied(_)))
+        );
+        send(Some(&expected)).await?; // A denied reverse send is skipped.
+        assert!(
+            take_requests().is_empty(),
+            "check local access before dialing"
+        );
+
+        let tx = db.new_transaction().await?;
+        tx.get_settings()?
+            .set_global_auth_key(AuthKey::active(None, Permission::Read))
+            .await?;
+        tx.commit().await?;
+
+        for recipient in [None, Some(&expected)] {
+            *peer.reply.lock().unwrap() = (LEGACY_RECEIPT_VERSION, true);
+            let result = send(recipient).await;
+            let requests = take_requests();
+            assert!(
+                matches!(&result, Err(Error::Sync(e)) if matches!(**e,
+                SyncError::ProtocolMismatch { expected: PROTOCOL_VERSION, received: LEGACY_RECEIPT_VERSION })),
+                "{result:?}; requests: {requests:?}"
+            );
+            assert_eq!(requests, ["handshake"]);
+
+            *peer.reply.lock().unwrap() = (PROTOCOL_VERSION, false);
+            assert!(
+                matches!(send(recipient).await, Err(Error::Sync(e)) if matches!(*e, SyncError::HandshakeFailed(_)))
+            );
+            assert_eq!(take_requests(), ["handshake"]);
+
+            *peer.reply.lock().unwrap() = (PROTOCOL_VERSION, true);
+            send(recipient).await?;
+            assert_eq!(take_requests(), ["handshake", "payload"]);
+        }
+        assert!(
+            matches!(send(Some(&PublicKey::random())).await, Err(Error::Sync(e)) if matches!(*e, SyncError::HandshakeFailed(_)))
+        );
+        assert_eq!(take_requests(), ["handshake"]);
+        assert!(sync.list_peers().await?.is_empty());
+        server.stop_server().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn foreground_pull_accepts_matching_bootstrap_and_incremental_responses() -> Result<()> {
+        let (source, _) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            NewAccount::passwordless("source"),
+        )
+        .await?;
+        let signer = source.signing_key()?;
+        let source_db = Database::create(&source, signer.clone(), Doc::new()).await?;
+        let tree = source_db.root_id();
+
+        // Make the tree public so the reverse send can use HTTP.
+        let tx = source_db.new_transaction().await?;
+        tx.get_settings()?
+            .set_global_auth_key(AuthKey::active(None, Permission::Read))
+            .await?;
+        let shared_tip = tx.commit().await?;
+        let peer = Arc::new(PublicPushPeer {
+            key: PrivateKey::generate(),
+            reply: Mutex::new((PROTOCOL_VERSION, true)),
+            requests: Mutex::default(),
+            pull_response: Mutex::new(Some(SyncResponse::Bootstrap(BootstrapResponse {
+                tree_id: tree.clone(),
+                root_entry: source_db.get_entry(tree).await?,
+                all_entries: vec![source_db.get_entry(&shared_tip).await?],
+                key_approved: false,
+                granted_permission: None,
+            }))),
+            sent_entries: Mutex::default(),
+        });
+        let server = HttpTransport::builder().bind("127.0.0.1:0").build_sync()?;
+        server.start_server(peer.clone()).await?;
+        let address = Address::http(server.get_server_address()?);
+        let expected = peer.key.public_key();
+        let (recipient, _) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            NewAccount::passwordless("recipient"),
+        )
+        .await?;
+        let sync = Sync::new(recipient.clone()).await?;
+        sync.register_transport("http", HttpTransport::builder())
+            .await?;
+
+        assert!(Database::open(&recipient, tree).await.is_err());
+        sync.sync_one_tree_with_peer_at(&address, &expected, tree, None, &[], None)
+            .await?;
+        let local_db = Database::open(&recipient, tree)
+            .await?
+            .with_key(signer.clone());
+        assert_eq!(local_db.get_entry(tree).await?.id(), *tree);
+        assert_eq!(
+            local_db.snapshot().await?.tips(),
+            std::slice::from_ref(&shared_tip)
+        );
+        assert_eq!(*peer.requests.lock().unwrap(), ["pull"]);
+
+        // Each replica appends independently from the shared bootstrap tip.
+        let tx = local_db.new_transaction().await?;
+        tx.get_store::<DocStore>("content")
+            .await?
+            .set_string("local", "left")
+            .await?;
+        let local_tip = tx.commit().await?;
+        let tx = source_db.new_transaction().await?;
+        tx.get_store::<DocStore>("content")
+            .await?
+            .set_string("remote", "right")
+            .await?;
+        let remote_tip = tx.commit().await?;
+        assert_eq!(
+            local_db.snapshot().await?.tips(),
+            std::slice::from_ref(&local_tip)
+        );
+        let response = SyncResponse::Incremental(IncrementalResponse {
+            tree_id: tree.clone(),
+            their_tips: vec![remote_tip.clone()],
+            missing_entries: vec![source_db.get_entry(&remote_tip).await?],
+        });
+        *peer.pull_response.lock().unwrap() = Some(response);
+
+        sync.sync_one_tree_with_peer_at(&address, &expected, tree, None, &[], None)
+            .await?;
+        let received = local_db.snapshot().await?;
+        assert_eq!(received.tips().len(), 2);
+        assert!(received.tips().contains(&remote_tip));
+        assert!(received.tips().contains(&local_tip));
+        assert_eq!(
+            *peer.requests.lock().unwrap(),
+            ["pull", "pull", "handshake", "payload"]
+        );
+        let sent = std::mem::take(&mut *peer.sent_entries.lock().unwrap());
+        assert!(sent.contains(&local_tip));
+        assert!(!sent.contains(&remote_tip));
+        server.stop_server().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn send_entries_receipt_checked_by_direct_and_reverse_sends() -> Result<()> {
+        let (instance, _) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            NewAccount::passwordless("sender"),
+        )
+        .await?;
+        let sync = Sync::new(instance.clone()).await?;
+        let db = Database::create(&instance, instance.signing_key()?.clone(), Doc::new()).await?;
+        let root = instance.require_local_engine()?.get(db.root_id()).await?;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        sync.background_tx
+            .set(super::super::BackgroundTask::command_stub(tx))
+            .unwrap();
+        let address = Address::http("unused by command stub");
+        let key = PublicKey::random();
+
+        for (count, receipt, accepted) in [
+            (0, SyncResponse::Ack, true),
+            (0, SyncResponse::Count(0), false),
+            (1, SyncResponse::Ack, true),
+            (1, SyncResponse::Count(1), false),
+            (2, SyncResponse::Count(2), true),
+            (2, SyncResponse::Count(1), false),
+            (2, SyncResponse::Count(3), false),
+            (2, SyncResponse::Ack, false),
+            (2, SyncResponse::Error("ingestion failed".into()), false),
+            (
+                2,
+                SyncResponse::BootstrapPending {
+                    request_id: "pending".into(),
+                    message: "pending".into(),
+                },
+                false,
+            ),
+        ] {
+            for reverse in [false, true] {
+                if reverse && count == 0 {
+                    continue;
+                }
+                let entries = vec![root.clone(); count];
+                let (result, ()) = tokio::join!(
+                    async {
+                        if reverse {
+                            sync.send_missing_entries_to_peer(&address, &key, db.root_id(), entries)
+                                .await
+                        } else {
+                            sync.send_entries(entries, &address).await
+                        }
+                    },
+                    async {
+                        let Some(SyncCommand::SendRequest {
+                            request, response, ..
+                        }) = rx.recv().await
+                        else {
+                            panic!("expected SendEntries command");
+                        };
+                        assert!(
+                            matches!(*request, SyncRequest::SendEntries(entries) if entries.len() == count)
+                        );
+                        response.send(Ok(receipt.clone())).unwrap();
+                    }
+                );
+                assert_eq!(
+                    result.is_ok(),
+                    accepted,
+                    "{count} entries, {receipt:?}, reverse={reverse}: {result:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reverse_send_skips_refusals_but_propagates_operational_errors() -> Result<()> {
+        let (instance, _) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            NewAccount::passwordless("sender"),
+        )
+        .await?;
+        let sync = Sync::new(instance.clone()).await?;
+        let db = Database::create(&instance, instance.signing_key()?.clone(), Doc::new()).await?;
+        let entries = db.get_all_entries().await?;
+        assert!(!entries.is_empty());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        sync.background_tx
+            .set(super::super::BackgroundTask::command_stub(tx))
+            .unwrap();
+        let address = Address::iroh("unused by command stub");
+        let key = PublicKey::random();
+
+        for (error, skipped) in [
+            (SyncError::PermissionDenied("no Read grant".into()), true),
+            (
+                SyncError::AuthenticationFailed("invalid recipient proof".into()),
+                true,
+            ),
+            (
+                SyncError::RecipientProofUnsupported {
+                    transport_type: "http".into(),
+                },
+                true,
+            ),
+            (SyncError::RequestOverloaded, false),
+            (SyncError::Network("proof stream reset".into()), false),
+            (
+                SyncError::Timeout {
+                    address: "peer".into(),
+                    phase: crate::sync::TimeoutPhase::Request,
+                    elapsed: std::time::Duration::from_secs(1),
+                },
+                false,
+            ),
+            (
+                SyncError::ProtocolMismatch {
+                    expected: 2,
+                    received: 1,
+                },
+                false,
+            ),
+        ] {
+            let expected = error.to_string();
+            let (result, ()) = tokio::join!(
+                sync.send_missing_entries_to_peer(&address, &key, db.root_id(), entries.clone()),
+                async {
+                    let command =
+                        tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                            .await
+                            .expect("reverse send did not issue a command");
+                    let Some(SyncCommand::SendRequest { response, .. }) = command else {
+                        panic!("expected reverse send command");
+                    };
+                    assert!(response.send(Err(error.into())).is_ok());
+                }
+            );
+            if skipped {
+                assert!(
+                    result.is_ok(),
+                    "reverse refusal should be skipped: {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(&result, Err(Error::Sync(e)) if e.to_string() == expected),
+                    "expected {expected}, got {result:?}"
+                );
+            }
+        }
+        Ok(())
     }
 }
 

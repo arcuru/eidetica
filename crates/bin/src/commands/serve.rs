@@ -4,7 +4,14 @@
 mod account_tests;
 pub(crate) mod accounts;
 
-use std::{future::IntoFuture, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+#[cfg(test)]
+use std::net::SocketAddr;
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     Form, Router,
@@ -13,7 +20,12 @@ use axum::{
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::{
+    net::TcpListener,
+    signal::unix::{SignalKind, signal},
+    sync::oneshot,
+    time::timeout,
+};
 use tower_cookies::{Cookie, CookieManagerLayer, Cookies, cookie::SameSite};
 use tracing_subscriber::EnvFilter;
 
@@ -24,12 +36,13 @@ use eidetica::{
     backend::database::{DbKind, InMemory, SqlxBackend},
     entry::ID,
     sync::{
-        DatabaseTicket, SyncError,
+        DatabaseTicket, Sync, SyncError,
         handler::{SyncHandler, SyncHandlerImpl},
         transports::{http::HttpTransport, iroh::IrohTransport},
     },
 };
 
+use super::daemon::DashboardAdmission;
 use crate::backend::{create_backend, open_instance};
 use crate::cli::ServeArgs;
 use crate::forms::{
@@ -84,31 +97,32 @@ pub async fn run(args: &ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    // Enable Sync on the instance (creates/loads sync tree)
-    instance.enable_sync().await?;
-    tracing::info!("Sync enabled on instance");
-
-    // Get sync object
-    let sync = instance.sync().ok_or("Sync not enabled on instance")?;
-
-    // Register transports for sync
-    sync.register_transport("iroh", IrohTransport::builder())
-        .await?;
-    sync.register_transport("http", HttpTransport::builder())
-        .await?;
-
-    // Start accepting incoming sync connections
-    sync.accept_connections().await?;
-    let iroh_address = sync.get_server_address_for("iroh").await?;
-    tracing::info!("Iroh server started: {}", iroh_address);
-
-    let app = web_router(instance.clone())
-        .merge(HttpTransport::create_router(http_sync_handler(&instance)));
-
-    // Bind server
+    // Reserve the shared listener before starting the sync engine.
     let addr = format!("{}:{}", args.host, args.port);
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let listener = TcpListener::bind(&addr).await?;
     let local_addr = listener.local_addr()?;
+    let stop = shutdown_signal()?;
+
+    instance.enable_sync().await?;
+    let sync = instance.sync().ok_or("Sync not enabled on instance")?;
+    let startup: eidetica::Result<String> = async {
+        sync.register_transport("iroh", IrohTransport::builder())
+            .await?;
+        register_http_sync(&sync, args).await?;
+        sync.accept_connections().await?;
+        sync.get_server_address_for("iroh").await
+    }
+    .await;
+    let iroh_address = match startup {
+        Ok(address) => address,
+        Err(error) => {
+            if let Err(shutdown) = sync.shutdown().await {
+                tracing::error!(%shutdown, "Sync cleanup after startup failure also failed");
+            }
+            return Err(error.into());
+        }
+    };
+    tracing::info!("Iroh server started: {}", iroh_address);
 
     // Print startup message
     println!("╔════════════════════════════════════════════════════════════════╗");
@@ -142,54 +156,114 @@ pub async fn run(args: &ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
         .clone()
         .unwrap_or_else(|| PathBuf::from("."));
 
-    // Start server with graceful shutdown
-    let serving_instance = instance.clone();
-    let server = axum::serve(
+    serve_until(
+        &instance,
         listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+        web_router(instance.clone()),
+        &data_dir,
+        stop,
+        Duration::from_secs(10),
     )
-    .with_graceful_shutdown(async move {
-        let instance = serving_instance;
-        let mut sigterm =
-            signal(SignalKind::terminate()).expect("failed to set up SIGTERM handler");
-        let mut sigint =
-            signal(SignalKind::interrupt()).expect("failed to set up SIGINT handler");
+    .await?;
 
+    println!("Server shut down");
+    Ok(())
+}
+
+pub(super) async fn register_http_sync(sync: &Sync, args: &ServeArgs) -> eidetica::Result<()> {
+    sync.register_transport("http", super::http_sync_builder(&args.http_sync))
+        .await
+}
+
+fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
+    Ok(async move {
         tokio::select! {
             _ = sigterm.recv() => tracing::info!("Received SIGTERM, initiating graceful shutdown..."),
             _ = sigint.recv() => tracing::info!("Received SIGINT, initiating graceful shutdown..."),
         }
+    })
+}
 
-        // Flush pending sync operations with timeout
-        let flush_timeout = Duration::from_secs(10);
-        if let Err(e) = tokio::time::timeout(flush_timeout, instance.flush_sync()).await {
-            tracing::warn!("Sync flush timed out: {e}");
-        }
+async fn serve_until(
+    instance: &Instance,
+    listener: TcpListener,
+    browser: Router,
+    data_dir: &Path,
+    stop: impl Future<Output = ()>,
+    grace: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let sync = instance.sync().expect("sync enabled");
+    let dashboard = Arc::new(DashboardAdmission::default());
+    let app = dashboard
+        .protect(browser)
+        .merge(HttpTransport::create_router(http_sync_handler(instance)));
+    let (close, closing) = oneshot::channel::<()>();
+    let mut server = tokio::spawn(HttpTransport::serve_router(listener, app, closing, grace));
+    let stopped = tokio::select! {
+        _ = stop => None,
+        result = &mut server => Some(result),
+        never = crate::backend::sqlite_maintenance(instance) => match never {},
+    };
 
-        // Save database on shutdown (only needed for InMemory backend)
-        let engine = instance.backend().local_engine();
-        if let Some(in_memory_backend) =
-            engine.as_ref().and_then(|e| e.as_any().downcast_ref::<InMemory>())
-        {
-            let json_path = data_dir.join("eidetica.json");
-            match in_memory_backend.save_to_file(&json_path) {
-                Ok(_) => {
-                    tracing::info!("Database saved to {}", json_path.display());
-                    println!("\nDatabase saved successfully");
-                }
-                Err(e) => {
-                    tracing::error!("Failed to save database: {e:?}");
-                    eprintln!("Failed to save database: {e:?}");
-                }
-            }
+    // Quiesce local browser writes, but keep peer HTTP available for the flush.
+    let dashboard_result = dashboard.close_and_drain(grace).await;
+    let flush_result = if dashboard_result.is_ok() {
+        match timeout(grace, instance.flush_sync()).await {
+            Ok(result) => result,
+            Err(_) => Err(SyncError::Network(
+                "Timed out flushing serve sync during shutdown".into(),
+            )
+            .into()),
         }
-    });
-    tokio::select! {
-        result = server.into_future() => result?,
-        never = crate::backend::sqlite_maintenance(&instance) => match never {},
+    } else {
+        Ok(())
+    };
+    drop(close);
+    // The HTTP supervisor owns the deadline and joins cancelled connections.
+    // Timing out this join externally would let handlers overlap the save.
+    let listener_result = match stopped {
+        Some(Ok(Ok(()))) => Err("serve listener stopped unexpectedly".into()),
+        Some(Ok(Err(error))) => Err(format!("serve listener failed: {error}")),
+        Some(Err(error)) => Err(format!("serve listener task failed: {error}")),
+        None => server
+            .await
+            .map_err(|error| format!("serve listener task failed: {error}"))
+            .and_then(|result| result.map_err(|error| error.to_string())),
+    };
+    let shutdown_result = sync.shutdown().await;
+    let save_result = save_in_memory(instance, data_dir);
+
+    // Do not return before all cleanup has run, even on listener/flush failure.
+    let results = [
+        dashboard_result.map_err(Into::into),
+        listener_result.map_err(Into::into),
+        flush_result.map_err(Into::into),
+        shutdown_result.map_err(Into::into),
+        save_result,
+    ];
+    let mut errors = results.into_iter().filter_map(Result::err);
+    let first = errors.next();
+    for error in errors {
+        tracing::error!(%error, "Additional serve shutdown failure");
     }
+    first.map_or(Ok(()), Err)
+}
 
-    println!("Server shut down");
+fn save_in_memory(instance: &Instance, data_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let engine = instance.backend().local_engine();
+    if let Some(backend) = engine
+        .as_ref()
+        .and_then(|e| e.as_any().downcast_ref::<InMemory>())
+    {
+        let path = data_dir.join("eidetica.json");
+        backend
+            .save_to_file(&path)
+            .map_err(|error| format!("Failed to save {}: {error}", path.display()))?;
+        tracing::info!("Database saved to {}", path.display());
+        println!("\nDatabase saved successfully");
+    }
     Ok(())
 }
 
@@ -976,3 +1050,6 @@ mod dashboard_tests;
 
 #[cfg(test)]
 mod test_helpers;
+
+#[cfg(test)]
+mod shutdown_tests;

@@ -1,25 +1,24 @@
-//! Exercise the private periodic round against local engines and real HTTP
-//! transports. No event loops or write callbacks run, so only an explicit
-//! periodic round can move data or update liveness.
+//! Exercise explicit periodic rounds and queue ticks against local engines.
+//! No event loops or write callbacks drive the tests.
 
 use super::*;
 use crate::{
-    NewAccount,
+    NewAccount, Snapshot,
     account::types::SyncSettings,
     auth::{AuthKey, Permission},
     backend::database::InMemory,
     crdt::Doc,
-    sync::{Sync, transports::http::HttpTransport},
+    sync::{Sync, handler::SyncHandler, protocol::RequestContext, transports::http::HttpTransport},
 };
 
-struct LocalPeer {
+pub(super) struct LocalPeer {
     instance: Instance,
     sync: Sync,
-    engine: BackgroundSync,
+    pub(super) engine: BackgroundSync,
 }
 
 impl LocalPeer {
-    async fn new() -> Result<Self> {
+    pub(super) async fn new() -> Result<Self> {
         // Always local, including when the wider suite selects the service backend.
         let (instance, _) =
             Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
@@ -27,12 +26,14 @@ impl LocalPeer {
         let sync = Sync::new(instance.clone()).await?;
         let (_, command_rx) = mpsc::channel(1);
         let mut engine = BackgroundSync {
+            settings_cache: Arc::default(),
+            dial_budget: Arc::new(Semaphore::new(MAX_CONCURRENT_DIALS)),
             transport_manager: TransportManager::new(),
             instance: instance.downgrade(),
             sync_tree_id: sync.sync_tree_root_id().clone(),
             queue: Arc::clone(&sync.queue),
             peer_state: Arc::clone(&sync.peer_state),
-            retry_queue: Vec::new(),
+            retry_queue: SyncQueue::new(),
             command_rx,
         };
         engine.transport_manager.add(
@@ -87,6 +88,76 @@ async fn write(database: &Database, message: &str) -> Result<ID> {
         .set_string("message", message)
         .await?;
     tx.commit().await
+}
+
+#[tokio::test]
+async fn outbound_reuses_linear_settings_but_checks_the_submission_cut() -> Result<()> {
+    use crate::backend::VerificationStatus;
+    let sender = LocalPeer::new().await?;
+    let tree = sender.shared_tree().await?;
+    let engine = sender.instance.require_local_engine()?;
+    let public = engine.verified_snapshot(tree.root_id()).await?;
+    let cache = &sender.engine.settings_cache;
+    for i in 0..16 {
+        let next = write(&tree, &i.to_string()).await?;
+        let entries = [engine.get(&next).await?];
+        assert!(
+            !outbound::requires_recipient_proof(&sender.instance, cache, &entries, None).await?
+        );
+    }
+    assert_eq!(cache.scans.load(std::sync::atomic::Ordering::Relaxed), 1);
+    // The root remains Verified but its public grant no longer does.
+    engine
+        .update_verification_status(&public.tips()[0], VerificationStatus::Failed)
+        .await?;
+    let root = engine.get(tree.root_id()).await?;
+    let result = outbound::send_entries(
+        &sender.instance,
+        cache,
+        &HttpTransport::builder().build_sync()?,
+        &Address::http("127.0.0.1:1"),
+        vec![root],
+        None,
+    )
+    .await;
+    assert!(matches!(result, Err(Error::Sync(e)) if matches!(*e, SyncError::PermissionDenied(_))));
+    Ok(())
+}
+
+#[tokio::test]
+async fn periodic_walk_pulls_next_tree_after_oversized_iroh_response() -> Result<()> {
+    use crate::sync::transports::iroh::IrohTransport;
+
+    let mut source = LocalPeer::new().await?;
+    let mut recipient = LocalPeer::new().await?;
+    let oversized = source.shared_tree().await?;
+    let small = source.shared_tree().await?;
+    // Each entry fits a local backend request; the cold response does not fit Iroh.
+    write(&oversized, &"a".repeat(600 * 1024)).await?;
+    write(&oversized, &"b".repeat(600 * 1024)).await?;
+    let small_tip = write(&small, "small history").await?;
+
+    for engine in [&mut source.engine, &mut recipient.engine] {
+        let transport = IrohTransport::builder().loopback_for_tests(0).build()?;
+        engine.transport_manager.add("iroh", Arc::new(transport));
+    }
+    source.engine.start_server(Some("iroh")).await?;
+    let address = Address::iroh(source.engine.transport_manager.get_server_address("iroh")?);
+    let peer = PeerId::new(source.instance.id());
+    let trees = [oversized.root_id().clone(), small.root_id().clone()];
+    let mut operation = SyncOperation::new("sync_peer");
+    assert!(
+        recipient
+            .engine
+            .sync_peer_trees(&peer, &address, &trees, &mut operation)
+            .await,
+        "the oversized first response must not stop the walk"
+    );
+    assert!(!recipient.instance.has_database(oversized.root_id()).await);
+    let replica = Database::open(&recipient.instance, small.root_id()).await?;
+    assert_eq!(replica.snapshot().await?, Snapshot::from([small_tip]));
+    source.engine.stop_server(Some("iroh")).await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -493,8 +564,7 @@ async fn verified_sync_periodic_round_advertises_and_transfers_only_verified_sta
 }
 
 #[tokio::test]
-async fn verified_sync_queue_and_retry_reject_nonverified_payloads_at_actual_send() -> Result<()> {
-    use crate::backend::VerificationStatus;
+async fn verified_sync_queue_discards_pending_payload_without_retrying() -> Result<()> {
     let mut sender = LocalPeer::new().await?;
     let mut recipient = LocalPeer::new().await?;
     let tree = sender.shared_tree().await?;
@@ -513,15 +583,914 @@ async fn verified_sync_queue_and_retry_reject_nonverified_payloads_at_actual_sen
     sender
         .sync
         .queue
-        .enqueue(&peer, pending.id(), tree.root_id().clone());
-    assert_eq!(sender.engine.process_queue().await, 1);
-    assert_eq!(sender.engine.retry_queue.len(), 1);
+        .enqueue(&peer, pending.id(), tree.root_id().clone())
+        .unwrap();
+    sender.engine.process_queue().await;
+    assert!(sender.engine.retry_queue.is_empty());
     assert!(!recipient.instance.has_entry(&pending.id()).await);
-    engine
-        .update_verification_status(&pending.id(), VerificationStatus::Failed)
+    let error = flush(&mut sender.engine).await.unwrap_err();
+    assert!(error.to_string().contains("1 discarded entries"), "{error}");
+    flush(&mut sender.engine).await?;
+    recipient.engine.stop_server(None).await?;
+    Ok(())
+}
+
+struct PushReceipt {
+    inner: SyncHandlerImpl,
+    response: std::sync::Mutex<SyncResponse>,
+    batches: std::sync::Mutex<Vec<Vec<ID>>>,
+}
+
+#[async_trait::async_trait]
+impl SyncHandler for PushReceipt {
+    async fn handle_request(
+        &self,
+        request: &SyncRequest,
+        context: &RequestContext,
+    ) -> SyncResponse {
+        if let SyncRequest::SendEntries(entries) = request {
+            self.batches
+                .lock()
+                .unwrap()
+                .push(entries.iter().map(|entry| entry.id_ref().clone()).collect());
+            return self.response.lock().unwrap().clone();
+        }
+        self.inner.handle_request(request, context).await
+    }
+}
+
+#[tokio::test]
+async fn send_entries_receipt_controls_queue_accounting() -> Result<()> {
+    let mut sender = LocalPeer::new().await?;
+    let mut recipient = LocalPeer::new().await?;
+    let tree = sender.shared_tree().await?;
+    let second = write(&tree, "next Verified update").await?;
+    let handler = Arc::new(PushReceipt {
+        inner: SyncHandlerImpl::new(
+            recipient.instance.clone(),
+            recipient.sync.sync_tree_root_id().clone(),
+        ),
+        response: std::sync::Mutex::new(SyncResponse::Count(2)),
+        batches: Default::default(),
+    });
+    recipient
+        .engine
+        .transport_manager
+        .start_server("http", handler.clone())
         .await?;
-    assert_eq!(sender.engine.flush_retry_queue().await, 1);
-    assert!(!recipient.instance.has_entry(&pending.id()).await);
+    sender.follow(&recipient, &[&tree]).await?;
+    let peer = PeerId::new(recipient.instance.id());
+    let root = tree.root_id();
+    for (receipt, accepted) in [
+        (SyncResponse::Count(2), true),
+        (SyncResponse::Count(1), false),
+        (SyncResponse::Count(3), false),
+        (SyncResponse::Ack, false),
+        (SyncResponse::Error("ingestion failed".into()), false),
+    ] {
+        *handler.response.lock().unwrap() = receipt.clone();
+        sender
+            .sync
+            .queue
+            .enqueue(&peer, root.clone(), root.clone())
+            .unwrap();
+        sender
+            .sync
+            .queue
+            .enqueue(&peer, second.clone(), root.clone())
+            .unwrap();
+        let result = flush(&mut sender.engine).await;
+        assert_eq!(
+            std::mem::take(&mut *handler.batches.lock().unwrap()),
+            [vec![root.clone(), second.clone()]]
+        );
+        if accepted {
+            result?;
+        } else {
+            let error = result.expect_err("an incomplete receipt must not settle the queue");
+            assert!(
+                error.to_string().contains("2 discarded entries"),
+                "{receipt:?}: {error}"
+            );
+        }
+        assert!(sender.sync.queue.is_empty());
+        assert!(sender.engine.retry_queue.is_empty());
+        flush(&mut sender.engine).await?;
+    }
+    recipient.engine.stop_server(None).await?;
+    Ok(())
+}
+
+async fn flush(engine: &mut BackgroundSync) -> Result<()> {
+    let (response, completion) = oneshot::channel();
+    engine
+        .handle_command(
+            SyncCommand::Flush { response },
+            &mut JoinSet::new(),
+            &mut JoinSet::new(),
+        )
+        .await;
+    completion
+        .await
+        .expect("engine responds to flush")
+        .into_result()
+}
+
+async fn queue_public_root(sender: &LocalPeer, peer: &PeerId, address: Address) -> Result<ID> {
+    let root = sender.shared_tree().await?.root_id().clone();
+    sender.sync.register_peer(peer.public_key(), None).await?;
+    sender
+        .sync
+        .add_peer_address(peer.public_key(), address)
+        .await?;
+    sender
+        .sync
+        .queue
+        .enqueue(peer, root.clone(), root.clone())
+        .unwrap();
+    Ok(root)
+}
+
+#[tokio::test]
+async fn flush_discards_a_complete_malformed_http_response_once() -> Result<()> {
+    flush_http_response(200, false).await
+}
+
+#[tokio::test]
+async fn flush_discards_an_http_refusal_once() -> Result<()> {
+    flush_http_response(403, false).await
+}
+
+#[tokio::test]
+async fn flush_discards_an_http_size_refusal_once() -> Result<()> {
+    flush_http_response(413, false).await
+}
+
+#[tokio::test]
+async fn flush_retries_queued_entries_when_dial_budget_is_full() -> Result<()> {
+    let mut sender = LocalPeer::new().await?;
+    let peer = PeerId::new(crate::auth::crypto::PrivateKey::generate().public_key());
+    let root = queue_public_root(&sender, &peer, Address::http("missing-port")).await?;
+    let budget = sender
+        .engine
+        .dial_budget
+        .clone()
+        .try_acquire_many_owned(u32::try_from(MAX_CONCURRENT_DIALS).unwrap())
+        .unwrap();
+
+    let error = flush(&mut sender.engine).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("0 discarded entries, 1 entries scheduled for retry"),
+        "{error}"
+    );
+    assert!(sender.engine.retry_queue.contains(&peer, &root, &root));
+
+    // With admission restored, this address fails permanently during parsing.
+    drop(budget);
+    let error = flush(&mut sender.engine).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("1 discarded entries, 0 entries scheduled for retry"),
+        "{error}"
+    );
+    assert!(sender.engine.retry_queue.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn flush_retries_temporary_http_responses() -> Result<()> {
+    for status in [408, 429, 503] {
+        flush_http_response(status, true).await?;
+    }
+    Ok(())
+}
+
+async fn flush_http_response(status: u16, retry: bool) -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+    use tokio::net::TcpListener;
+
+    let mut sender = LocalPeer::new().await?;
+    let recipient = LocalPeer::new().await?;
+    let peer = PeerId::new(recipient.instance.id());
+    let handler = Arc::new(SyncHandlerImpl::new(
+        recipient.instance.clone(),
+        recipient.sync.sync_tree_root_id().clone(),
+    ));
+    let pushes = Arc::new(AtomicUsize::new(0));
+    let count = pushes.clone();
+    let router = Router::new().route(
+        "/api/v0",
+        post(move |Json(request): Json<SyncRequest>| {
+            let handler = handler.clone();
+            let count = count.clone();
+            async move {
+                match request {
+                    SyncRequest::Handshake(_) => Json(
+                        handler
+                            .handle_request(&request, &RequestContext::default())
+                            .await,
+                    )
+                    .into_response(),
+                    SyncRequest::SendEntries(entries) => {
+                        assert_eq!(entries.len(), 1);
+                        if count.fetch_add(1, Ordering::Relaxed) == 0 {
+                            (StatusCode::from_u16(status).unwrap(), "{incomplete JSON")
+                                .into_response()
+                        } else {
+                            Json(SyncResponse::Ack).into_response()
+                        }
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = Address::http(listener.local_addr().unwrap().to_string());
+    let mut server = JoinSet::new();
+    server.spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let root = queue_public_root(&sender, &peer, address).await?;
+
+    let error = flush(&mut sender.engine).await.unwrap_err();
+    let counts = if retry {
+        "0 discarded entries, 1 entries scheduled for retry"
+    } else {
+        "1 discarded entries, 0 entries scheduled for retry"
+    };
+    assert!(error.to_string().contains(counts), "HTTP {status}: {error}");
+    assert_eq!(
+        sender.engine.retry_queue.contains(&peer, &root, &root),
+        retry
+    );
+    assert_eq!(pushes.load(Ordering::Relaxed), 1);
+    flush(&mut sender.engine).await?;
+    assert_eq!(pushes.load(Ordering::Relaxed), if retry { 2 } else { 1 });
+    assert!(sender.engine.retry_queue.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn flush_discards_a_complete_malformed_iroh_response_once() -> Result<()> {
+    use crate::sync::transports::iroh::IrohTransport;
+
+    let mut sender = LocalPeer::new().await?;
+    let (endpoint, address) = IrohTransport::loopback_endpoint_for_test().await?;
+    sender.engine.transport_manager.add(
+        "iroh",
+        Arc::new(IrohTransport::builder().loopback_for_tests(0).build()?),
+    );
+    let peer = PeerId::new(PublicKey::random());
+    queue_public_root(&sender, &peer, address).await?;
+    let exchange = async {
+        let conn = endpoint.accept().await.unwrap().await.unwrap();
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        let bytes = recv.read_to_end(4096).await.unwrap();
+        assert!(matches!(
+            serde_json::from_slice(&bytes),
+            Ok(SyncRequest::Handshake(_))
+        ));
+        send.write_all(b"{incomplete JSON").await.unwrap();
+        send.finish().unwrap();
+        // Keep the connection alive until the client observes the stream finish.
+        conn
+    };
+    let (result, _conn) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(flush(&mut sender.engine), exchange)
+    })
+    .await
+    .expect("fixture did not complete the handshake exchange");
+
+    let error = result.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("1 discarded entries, 0 entries scheduled for retry"),
+        "{error}"
+    );
+    assert!(sender.engine.retry_queue.is_empty());
+    tokio::time::timeout(Duration::from_secs(1), flush(&mut sender.engine))
+        .await
+        .expect("second flush must not open another connection")?;
+    endpoint.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_flush_keeps_discard_counts_until_received() -> Result<()> {
+    let mut sender = LocalPeer::new().await?;
+    let tree = sender.shared_tree().await?;
+    let peer = PeerId::new(PublicKey::random());
+    let pending = withheld(tree.root_id(), b"not Verified");
+    sender
+        .instance
+        .require_local_engine()?
+        .put(pending.clone())
+        .await?;
+    for drop_before_reply in [true, false] {
+        sender
+            .sync
+            .queue
+            .enqueue(&peer, pending.id(), tree.root_id().clone())?;
+        let (response, reply) = oneshot::channel();
+        let mut reply = Some(reply);
+        if drop_before_reply {
+            drop(reply.take());
+        }
+        sender
+            .engine
+            .handle_command(
+                SyncCommand::Flush { response },
+                &mut JoinSet::new(),
+                &mut JoinSet::new(),
+            )
+            .await;
+        drop(reply);
+        assert!(sender.sync.queue.is_empty());
+        assert!(sender.engine.retry_queue.is_empty());
+        let error = flush(&mut sender.engine)
+            .await
+            .expect_err("cancelled reply must not consume the discard");
+        assert!(
+            error
+                .to_string()
+                .contains("1 discarded entries, 0 entries scheduled for retry"),
+            "{error}"
+        );
+        flush(&mut sender.engine).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn first_and_restarted_write_queue_overflow_recovers_by_pull() -> Result<()> {
+    use crate::{
+        backend::VerificationStatus,
+        sync::{BackgroundTask, queue::MAX_IDS_PER_GROUP},
+    };
+
+    let mut source = LocalPeer::new().await?;
+    let mut recipient = LocalPeer::new().await?;
+    let tree = source.shared_tree().await?;
+    let mut owner = source.instance.login_account("owner", "").await?;
+    let key = owner.get_default_key()?;
+    owner
+        .track_database(tree.root_id().clone(), &key, SyncSettings::on_commit())
+        .await?;
+    source
+        .sync
+        .sync_account(owner.login_id(), owner.account().id())
+        .await?;
+    source.engine.start_server(None).await?;
+    recipient.engine.start_server(None).await?;
+    source.follow(&recipient, &[&tree]).await?;
+    recipient.follow(&source, &[&tree]).await?;
+    // Two existing entries (root and sharing settings) plus this linear history.
+    let mut last = tree.root_id().clone();
+    for i in 0..MAX_IDS_PER_GROUP {
+        last = write(&tree, &i.to_string()).await?;
+    }
+    let replica = recipient.instance.require_local_engine()?;
+    for restart in [false, true] {
+        if restart {
+            source.sync.shutdown().await?;
+            source.sync =
+                Sync::load(source.instance.clone(), source.sync.sync_tree_root_id()).await?;
+            source.engine.queue = Arc::clone(&source.sync.queue);
+        }
+        let (commands, _receiver) = mpsc::channel(1);
+        source
+            .sync
+            .background_tx
+            .set(BackgroundTask::command_stub(commands))
+            .unwrap();
+        source.sync.on_local_write(&tree).await?;
+        let error = flush(&mut source.engine)
+            .await
+            .expect_err("first frontier exceeds the queue cap");
+        assert!(
+            error
+                .to_string()
+                .contains("2 discarded entries, 0 entries scheduled for retry"),
+            "{error}"
+        );
+        assert_eq!(
+            replica.get_verification_status(tree.root_id()).await?,
+            VerificationStatus::Verified
+        );
+        assert!(!recipient.instance.has_entry(&last).await);
+        source.sync.on_local_write(&tree).await?;
+        assert!(
+            source.sync.queue.is_empty(),
+            "unchanged frontier must not replay overflow"
+        );
+        flush(&mut source.engine).await?;
+    }
+
+    recipient.engine.periodic_sync_all_peers().await;
+    assert_eq!(
+        replica.get_verification_status(&last).await?,
+        VerificationStatus::Verified
+    );
+    assert_eq!(
+        replica.verified_snapshot(tree.root_id()).await?,
+        tree.snapshot().await?
+    );
+    recipient.engine.stop_server(None).await?;
+    source.engine.stop_server(None).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_queue_rotates_from_unreachable_to_healthy_peer() -> Result<()> {
+    use crate::sync::queue::MAX_IDS_PER_BATCH;
+
+    let sender = LocalPeer::new().await?;
+    let mut dead = LocalPeer::new().await?;
+    let mut healthy = LocalPeer::new().await?;
+    let tree = sender.shared_tree().await?;
+    let root = tree.root_id();
+    dead.engine.start_server(None).await?;
+    healthy.engine.start_server(None).await?;
+    sender.follow(&dead, &[&tree]).await?;
+    sender.follow(&healthy, &[&tree]).await?;
+    dead.engine.stop_server(None).await?;
+    let dead_id = PeerId::new(dead.instance.id());
+    let healthy_id = PeerId::new(healthy.instance.id());
+    let queue = &sender.sync.queue;
+    queue.enqueue(&dead_id, root.clone(), root.clone()).unwrap();
+    // Keep the first group nonempty after its turn, then fill the rest of
+    // this tick with wrong-tree hints. Loading the real root must reject them.
+    for i in 0..MAX_IDS_PER_BATCH {
+        queue
+            .enqueue(&dead_id, ID::from_bytes(i.to_le_bytes()), root.clone())
+            .unwrap();
+    }
+    for i in 1..MAX_BATCHES_PER_TICK {
+        queue
+            .enqueue(&dead_id, root.clone(), ID::from_bytes(i.to_le_bytes()))
+            .unwrap();
+    }
+    let entry = sender.instance.require_local_engine()?.get(root).await?;
+    let (commands, _receiver) = mpsc::channel(1);
+    sender
+        .sync
+        .background_tx
+        .set(crate::sync::BackgroundTask::command_stub(commands))
+        .unwrap();
+    sender
+        .sync
+        .send_entries_to_peer(&healthy_id, vec![entry])
+        .await?;
+
+    sender.engine.process_queue().await;
+    assert!(
+        !healthy.instance.has_entry(root).await,
+        "tick budget exceeded"
+    );
+    assert_eq!(queue.group_count(), 2);
+    assert_eq!(queue.front_batch(None).unwrap().peer, healthy_id);
+    assert_eq!(sender.engine.retry_queue.group_count(), 1);
+
+    sender.engine.process_queue().await;
+    assert!(healthy.instance.has_entry(root).await);
+    assert!(queue.is_empty());
+    assert_eq!(sender.engine.retry_queue.group_count(), 1);
+    healthy.engine.stop_server(None).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn protected_queue_retries_with_an_explicit_http_alternative() -> Result<()> {
+    protected_queue_retries_with_unusable_alternative(true).await
+}
+
+#[tokio::test]
+async fn protected_queue_retries_with_a_learned_raw_iroh_address() -> Result<()> {
+    protected_queue_retries_with_unusable_alternative(false).await
+}
+
+async fn protected_queue_retries_with_unusable_alternative(explicit_http: bool) -> Result<()> {
+    use iroh::EndpointAddr;
+    use iroh_tickets::{Ticket, endpoint::EndpointTicket};
+
+    use crate::sync::{
+        handshake,
+        route_preference_tests::{Fixture, RouteLog},
+        transports::iroh::IrohTransport,
+    };
+
+    let mut sender = LocalPeer::new().await?;
+    let recipient = LocalPeer::new().await?;
+    let peer = PeerId::new(recipient.instance.id());
+    let receiver = IrohTransport::builder().loopback_for_tests(0).build()?;
+    let handler = Arc::new(SyncHandlerImpl::new(
+        recipient.instance.clone(),
+        recipient.sync.sync_tree_root_id().clone(),
+    ));
+    receiver.start_server(handler.clone()).await?;
+    let live = Address::iroh(receiver.get_server_address()?);
+    let endpoint_id = EndpointTicket::decode_string(&live.address)
+        .unwrap()
+        .endpoint_addr()
+        .id;
+    // A valid ticket for an offline endpoint, with no paths or address discovery.
+    let offline = iroh::SecretKey::from_bytes(&[42; 32]).public();
+    let unreachable =
+        Address::iroh(EndpointTicket::new(EndpointAddr::new(offline)).encode_string());
+    let client = Arc::new(IrohTransport::builder().loopback_for_tests(0).build()?);
+    assert!(matches!(
+        client.connect_authenticated(&unreachable, peer.public_key()).await,
+        Err(error) if error.is_network_error()
+    ));
+    sender.engine.transport_manager.add("iroh", client.clone());
+
+    let db = Database::create(
+        &sender.instance,
+        sender.instance.signing_key()?.clone(),
+        Doc::new(),
+    )
+    .await?;
+    let tx = db.new_transaction().await?;
+    tx.get_settings()?
+        .set_auth_key(peer.public_key(), AuthKey::active(None, Permission::Read))
+        .await?;
+    tx.commit().await?;
+    let root = db.root_id();
+    let enqueue = || {
+        sender
+            .sync
+            .queue
+            .enqueue(&peer, root.clone(), root.clone())
+            .unwrap()
+    };
+    let log = RouteLog::default();
+    let alternative = if explicit_http {
+        sender.engine.transport_manager.add(
+            "http",
+            Arc::new(Fixture {
+                kind: "http",
+                log: log.clone(),
+                source: handler,
+                down: Arc::default(),
+            }),
+        );
+        let http = Address::http("127.0.0.1:1");
+        sender.sync.register_peer(peer.public_key(), None).await?;
+        sender
+            .sync
+            .add_peer_address(peer.public_key(), http.clone())
+            .await?;
+
+        enqueue();
+        let error = flush(&mut sender.engine).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("1 discarded entries, 0 entries scheduled for retry"),
+            "{error}"
+        );
+        assert!(sender.engine.retry_queue.is_empty());
+        http
+    } else {
+        client
+            .start_server(Arc::new(SyncHandlerImpl::new(
+                sender.instance.clone(),
+                sender.sync.sync_tree_root_id().clone(),
+            )))
+            .await?;
+        let request = handshake::request(recipient.instance.id(), Vec::new());
+        let response = receiver
+            .send_request(
+                &Address::iroh(client.get_server_address()?),
+                &SyncRequest::Handshake(request),
+            )
+            .await?;
+        assert!(matches!(response, SyncResponse::Handshake(_)));
+        let raw = Address::iroh(endpoint_id.to_string());
+        let txn = sender.sync.sync_tree.new_transaction().await?;
+        assert_eq!(
+            PeerManager::new(&txn)
+                .get_addresses(peer.public_key(), None)
+                .await?,
+            std::slice::from_ref(&raw)
+        );
+        raw
+    };
+
+    sender
+        .sync
+        .add_peer_address(peer.public_key(), unreachable.clone())
+        .await?;
+    enqueue();
+    let error = flush(&mut sender.engine).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("0 discarded entries, 1 entries scheduled for retry"),
+        "{error}"
+    );
+    assert!(sender.engine.retry_queue.contains(&peer, root, root));
+    assert!(!recipient.instance.has_entry(root).await);
+    {
+        let txn = sender.sync.sync_tree.new_transaction().await?;
+        let routes = PeerManager::new(&txn)
+            .outbound_addresses(peer.public_key())
+            .await?;
+        assert!(routes.contains(&unreachable));
+        assert_eq!(routes.contains(&alternative), explicit_http);
+    }
+
+    sender
+        .sync
+        .add_peer_address(peer.public_key(), live)
+        .await?;
+    flush(&mut sender.engine).await?;
+    assert!(recipient.instance.has_entry(root).await);
+    assert!(sender.engine.retry_queue.is_empty());
+    assert!(log.take().is_empty(), "protected send used unbound HTTP");
+    receiver.stop_server().await?;
+    if !explicit_http {
+        client.stop_server().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn mixed_queue_ticks_deliver_public_writes_and_reuse_settings_folds() -> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    use crate::{Snapshot, backend::VerificationStatus, sync::route_preference_tests::Fixture};
+
+    let mut sender = LocalPeer::new().await?;
+    let mut healthy = LocalPeer::new().await?;
+    let mut refused = LocalPeer::new().await?;
+    let public = sender.shared_tree().await?;
+    let protected = Database::create(
+        &sender.instance,
+        sender.instance.signing_key()?.clone(),
+        Doc::new(),
+    )
+    .await?;
+    let tx = protected.new_transaction().await?;
+    // The peer has Read, but HTTP cannot prove its Instance key.
+    tx.get_settings()?
+        .set_auth_key(
+            &refused.instance.id(),
+            AuthKey::active(None, Permission::Read),
+        )
+        .await?;
+    let grant = tx.commit().await?;
+
+    healthy.engine.start_server(None).await?;
+    refused.engine.start_server(None).await?;
+    sender.follow(&healthy, &[&public]).await?;
+    sender.follow(&refused, &[&protected]).await?;
+    let dead = PeerId::new(PublicKey::random());
+    sender.engine.transport_manager.add(
+        "offline",
+        Arc::new(Fixture {
+            kind: "offline",
+            log: Default::default(),
+            source: Arc::new(SyncHandlerImpl::new(
+                healthy.instance.clone(),
+                healthy.sync.sync_tree_root_id().clone(),
+            )),
+            down: Arc::new(true.into()),
+        }),
+    );
+    sender.sync.register_peer(dead.public_key(), None).await?;
+    sender
+        .sync
+        .add_peer_address(dead.public_key(), Address::new("offline", "unreachable"))
+        .await?;
+
+    let queue = &sender.sync.queue;
+    let healthy_id = PeerId::new(healthy.instance.id());
+    let refused_id = PeerId::new(refused.instance.id());
+    let replica = healthy.instance.require_local_engine()?;
+    let scans = || sender.engine.settings_cache.scans.load(Ordering::Relaxed);
+    let tick = async |public_ids: &[ID], protected_ids: &[ID]| -> Result<()> {
+        let last = public_ids.last().unwrap();
+        queue
+            .enqueue(&dead, last.clone(), public.root_id().clone())
+            .unwrap();
+        for id in protected_ids {
+            queue
+                .enqueue(&refused_id, id.clone(), protected.root_id().clone())
+                .unwrap();
+        }
+        for id in public_ids {
+            assert!(!healthy.instance.has_entry(id).await);
+            queue
+                .enqueue(&healthy_id, id.clone(), public.root_id().clone())
+                .unwrap();
+        }
+        sender.engine.process_queue().await;
+        assert!(queue.is_empty(), "all three groups get a turn in one tick");
+        for id in public_ids {
+            assert_eq!(
+                replica.get_verification_status(id).await?,
+                VerificationStatus::Verified,
+                "healthy peer did not receive and verify {id} in this tick"
+            );
+        }
+        for id in protected_ids {
+            assert!(!refused.instance.has_entry(id).await, "disclosed {id}");
+            assert!(
+                !sender
+                    .engine
+                    .retry_queue
+                    .contains(&refused_id, protected.root_id(), id)
+            );
+        }
+        assert_eq!(queue.take_discarded(), protected_ids.len());
+        assert_eq!(sender.engine.retry_queue.group_count(), 1);
+        assert!(
+            sender
+                .engine
+                .retry_queue
+                .contains(&dead, public.root_id(), last)
+        );
+        Ok(())
+    };
+
+    let seed = public.snapshot().await?.tips()[0].clone();
+    tick(
+        &[public.root_id().clone(), seed],
+        &[protected.root_id().clone(), grant],
+    )
+    .await?;
+    let warm = scans();
+    assert_eq!(warm, 2, "one cold fold per tree");
+    for i in 0..12 {
+        tick(
+            &[write(&public, &format!("linear {i}")).await?],
+            &[write(&protected, &format!("private {i}")).await?],
+        )
+        .await?;
+    }
+    assert_eq!(scans(), warm, "linear writes reuse both folds");
+
+    let fork = public.snapshot().await?;
+    let mut branches = Vec::new();
+    for name in ["left", "right"] {
+        let tx = public.new_transaction_at(&fork).await?;
+        tx.get_store::<DocStore>("messages")
+            .await?
+            .set_string("message", name)
+            .await?;
+        branches.push(tx.commit().await?);
+    }
+    assert_eq!(public.snapshot().await?, Snapshot::from(branches.clone()));
+    tick(&branches, &[write(&protected, "fork tick").await?]).await?;
+    assert_eq!(scans() - warm, 1, "multi-tip cut folds once");
+
+    let merge = write(&public, "merge").await?;
+    assert_eq!(
+        Snapshot::from(public.get_entry(&merge).await?.parents()?),
+        Snapshot::from(branches)
+    );
+    tick(&[merge], &[write(&protected, "merge tick").await?]).await?;
+    assert_eq!(scans() - warm, 1, "merge reuses its cached parent cut");
+
+    let tx = public.new_transaction().await?;
+    tx.get_settings()?
+        .set_auth_key(
+            &healthy.instance.id(),
+            AuthKey::active(None, Permission::Read),
+        )
+        .await?;
+    let change = tx.commit().await?;
+    tick(&[change], &[write(&protected, "settings tick").await?]).await?;
+    assert_eq!(scans() - warm, 2, "accepted settings change folds once");
+    for i in 0..12 {
+        tick(
+            &[write(&public, &format!("after settings {i}")).await?],
+            &[write(&protected, &format!("still private {i}")).await?],
+        )
+        .await?;
+    }
+    assert_eq!(scans() - warm, 2, "linear reuse resumes after the change");
+    healthy.engine.stop_server(None).await?;
+    refused.engine.stop_server(None).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn flush_reports_final_network_failure_even_after_retry_was_discarded() -> Result<()> {
+    use crate::sync::route_preference_tests::{Fixture, RouteLog};
+
+    let mut sender = LocalPeer::new().await?;
+    let dead = LocalPeer::new().await?;
+    let tree = sender.shared_tree().await?;
+    let peer = PeerId::new(dead.instance.id());
+    let root = tree.root_id();
+    let log = RouteLog::default();
+    sender.engine.transport_manager.add(
+        "offline",
+        Arc::new(Fixture {
+            kind: "offline",
+            log: log.clone(),
+            source: Arc::new(SyncHandlerImpl::new(
+                dead.instance.clone(),
+                dead.sync.sync_tree_root_id().clone(),
+            )),
+            down: Arc::new(true.into()),
+        }),
+    );
+    sender.sync.register_peer(peer.public_key(), None).await?;
+    sender
+        .sync
+        .add_peer_address(peer.public_key(), Address::new("offline", "unreachable"))
+        .await?;
+
+    for on_tick in [false, true] {
+        assert!(sender.engine.retry_queue.push(
+            &peer,
+            root,
+            PendingId {
+                id: root.clone(),
+                attempts: MAX_SEND_ATTEMPTS - 1,
+                ready_at_ms: if on_tick { 0 } else { u64::MAX },
+            },
+        ));
+        if on_tick {
+            sender.engine.process_retry_queue().await;
+            assert!(sender.engine.retry_queue.is_empty());
+        } else {
+            sender
+                .sync
+                .queue
+                .enqueue(&peer, root.clone(), root.clone())
+                .unwrap();
+        }
+        let error = flush(&mut sender.engine).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("1 discarded entries, 0 entries scheduled for retry"),
+            "{error}"
+        );
+        assert_eq!(log.take(), [("offline", "handshake")]);
+        assert!(sender.engine.retry_queue.is_empty());
+        flush(&mut sender.engine).await?;
+        assert!(log.take().is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn flush_sends_cross_snapshot_duplicate_once_and_keeps_distinct_work() -> Result<()> {
+    let mut sender = LocalPeer::new().await?;
+    let mut recipient = LocalPeer::new().await?;
+    let tree = sender.shared_tree().await?;
+    let second = write(&tree, "distinct Verified update").await?;
+    let handler = Arc::new(PushReceipt {
+        inner: SyncHandlerImpl::new(
+            recipient.instance.clone(),
+            recipient.sync.sync_tree_root_id().clone(),
+        ),
+        response: std::sync::Mutex::new(SyncResponse::Ack),
+        batches: Default::default(),
+    });
+    recipient
+        .engine
+        .transport_manager
+        .start_server("http", handler.clone())
+        .await?;
+    sender.follow(&recipient, &[&tree]).await?;
+    let peer = PeerId::new(recipient.instance.id());
+    let root = tree.root_id();
+    sender
+        .sync
+        .queue
+        .enqueue(&peer, second.clone(), root.clone())
+        .unwrap();
+    sender
+        .sync
+        .queue
+        .enqueue(&peer, root.clone(), root.clone())
+        .unwrap();
+    assert!(sender.engine.retry_queue.push(
+        &peer,
+        root,
+        PendingId {
+            id: root.clone(),
+            attempts: 1,
+            ready_at_ms: u64::MAX,
+        },
+    ));
+    flush(&mut sender.engine).await?;
+    flush(&mut sender.engine).await?;
+    assert_eq!(
+        *handler.batches.lock().unwrap(),
+        [vec![root.clone()], vec![second]]
+    );
     recipient.engine.stop_server(None).await?;
     Ok(())
 }

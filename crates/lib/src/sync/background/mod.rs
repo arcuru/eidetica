@@ -7,7 +7,8 @@
 use std::{sync::Arc, time::Duration};
 
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
+    task::{JoinHandle, JoinSet},
     time::interval,
 };
 use tracing::{Instrument, debug, info, info_span, trace};
@@ -16,17 +17,20 @@ use super::{
     error::SyncError,
     handler::SyncHandlerImpl,
     operation::SyncOperation,
+    ops::validate_incremental_response_tree,
+    outbound,
     peer_manager::PeerManager,
     peer_state::PeerStates,
     peer_types::{Address, PeerId, PeerStatus},
     protocol::{SyncRequest, SyncRequestAuth, SyncResponse, SyncTreeRequest},
-    queue::SyncQueue,
+    queue::{Group, MAX_BATCH_BYTES, PendingId, SyncQueue},
     transport_manager::TransportManager,
     transports::SyncTransport,
 };
 use crate::{
     Database, Error, Instance, Result, WeakInstance,
     auth::crypto::PublicKey,
+    backend::BackendError,
     entry::{Entry, ID},
     store::DocStore,
 };
@@ -39,12 +43,8 @@ mod periodic_tests;
 /// Commands that can be sent to the background sync engine
 #[allow(clippy::large_enum_variant)]
 pub enum SyncCommand {
-    /// Send entries to a specific peer
-    SendEntries { peer: PeerId, entries: Vec<Entry> },
     /// Trigger immediate sync with a peer
     SyncWithPeer { peer: PeerId },
-    /// Shutdown the background engine
-    Shutdown,
 
     // Transport management
     /// Add a named transport to the transport manager
@@ -97,13 +97,46 @@ pub enum SyncCommand {
         span: tracing::Span,
         address: Address,
         request: Box<SyncRequest>,
+        /// Expected Instance key for an incremental reverse send, never a user signer.
+        recipient: Option<PublicKey>,
         response: oneshot::Sender<Result<SyncResponse>>,
     },
 
     /// Flush: process all queued entries and retry queue, then respond.
     Flush {
-        response: oneshot::Sender<Result<()>>,
+        response: oneshot::Sender<FlushReport>,
     },
+}
+
+/// Completed flush whose terminal discards are consumed only by the receiver.
+/// Dropping an unread report returns its discards for a later flush.
+pub struct FlushReport {
+    queue: Arc<SyncQueue>,
+    discarded: usize,
+    retrying: usize,
+}
+
+impl FlushReport {
+    /// Consume the report and acknowledge its terminal discard count.
+    pub fn into_result(mut self) -> Result<()> {
+        let discarded = std::mem::take(&mut self.discarded);
+        let retrying = self.retrying;
+        if discarded == 0 && retrying == 0 {
+            Ok(())
+        } else {
+            Err(SyncError::Network(format!(
+                "Flush incomplete: {discarded} discarded entries, {retrying} entries scheduled for retry"
+            )).into())
+        }
+    }
+}
+
+impl Drop for FlushReport {
+    fn drop(&mut self) {
+        if self.discarded != 0 {
+            self.queue.record_discarded(self.discarded);
+        }
+    }
 }
 
 // Manual Debug impl required because:
@@ -114,15 +147,9 @@ pub enum SyncCommand {
 impl std::fmt::Debug for SyncCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::SendEntries { peer, entries } => f
-                .debug_struct("SendEntries")
-                .field("peer", peer)
-                .field("entries_count", &entries.len())
-                .finish(),
             Self::SyncWithPeer { peer } => {
                 f.debug_struct("SyncWithPeer").field("peer", peer).finish()
             }
-            Self::Shutdown => write!(f, "Shutdown"),
             Self::AddTransport {
                 name, transport, ..
             } => f
@@ -157,18 +184,20 @@ impl std::fmt::Debug for SyncCommand {
     }
 }
 
-/// Entry in the retry queue for failed sends
-#[derive(Debug, Clone)]
-struct RetryEntry {
-    peer: PeerId,
-    entries: Vec<Entry>,
-    attempts: u32,
-    /// Timestamp of last attempt in milliseconds since Unix epoch
-    last_attempt_ms: u64,
+struct SelectedRoute {
+    transport: Arc<dyn SyncTransport>,
+    address: Address,
+    channel: Option<outbound::RecipientConnection>,
 }
+
+const MAX_BATCHES_PER_TICK: usize = 4;
+const MAX_SEND_ATTEMPTS: u32 = 10;
 
 /// Background sync engine that owns all sync state and handles operations
 pub struct BackgroundSync {
+    settings_cache: Arc<super::history::SettingsCache>,
+    dial_budget: Arc<Semaphore>,
+
     // Core components - owns everything
     pub(super) transport_manager: TransportManager,
     instance: WeakInstance,
@@ -181,7 +210,7 @@ pub struct BackgroundSync {
     peer_state: Arc<PeerStates>,
 
     // Retry queue for failed sends
-    retry_queue: Vec<RetryEntry>,
+    retry_queue: SyncQueue,
 
     // Communication
     command_rx: mpsc::Receiver<SyncCommand>,
@@ -191,9 +220,22 @@ pub struct BackgroundSync {
 /// periodic sync can hold open. Bounds a large peer set; well above the point
 /// where the work stops being dominated by any single unreachable peer.
 const MAX_CONCURRENT_PEER_SYNCS: usize = 16;
+// Leave room for concurrent multi-address races without opening a socket for
+// every address supplied by arbitrarily many foreground callers.
+const MAX_CONCURRENT_DIALS: usize = 128;
+const MAX_CONCURRENT_REQUESTS: usize = 16;
+
+/// Drop inline sync work before the engine starts its joined cleanup.
+async fn interrupted(shutdown: &mut watch::Receiver<()>, work: impl Future<Output = ()>) -> bool {
+    tokio::select! {
+        biased;
+        _ = shutdown.changed() => true,
+        () = work => false,
+    }
+}
 
 impl BackgroundSync {
-    /// Start the background sync engine and return a command sender.
+    /// Start the background sync engine and return its command sender and join handle.
     ///
     /// The engine starts with no transports registered. Use `AddTransport`
     /// commands to add transports after starting.
@@ -202,23 +244,23 @@ impl BackgroundSync {
         sync_tree_id: ID,
         queue: Arc<SyncQueue>,
         peer_state: Arc<PeerStates>,
-    ) -> mpsc::Sender<SyncCommand> {
+        shutdown: watch::Receiver<()>,
+    ) -> (mpsc::Sender<SyncCommand>, JoinHandle<Result<()>>) {
         let (tx, rx) = mpsc::channel(100);
 
         let background = Self {
+            settings_cache: Arc::default(),
+            dial_budget: Arc::new(Semaphore::new(MAX_CONCURRENT_DIALS)),
             transport_manager: TransportManager::new(),
             instance: instance.downgrade(),
             sync_tree_id,
             queue,
             peer_state,
-            retry_queue: Vec::new(),
+            retry_queue: SyncQueue::new(),
             command_rx: rx,
         };
 
-        // Spawn background sync as a regular tokio task
-        // (Transaction is now Send since it uses Arc<Mutex>)
-        tokio::spawn(background.run());
-        tx
+        (tx, tokio::spawn(background.run(shutdown)))
     }
 
     /// Upgrade the weak instance reference to a strong reference.
@@ -226,6 +268,12 @@ impl BackgroundSync {
         self.instance
             .upgrade()
             .ok_or_else(|| SyncError::InstanceDropped.into())
+    }
+
+    fn try_admit_dial(budget: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit> {
+        Arc::clone(budget)
+            .try_acquire_owned()
+            .map_err(|_| SyncError::RequestOverloaded.into())
     }
 
     /// Collect what a handshake needs so it can run off the command loop.
@@ -312,7 +360,7 @@ impl BackgroundSync {
     }
 
     /// Main event loop that handles all sync operations
-    async fn run(mut self) {
+    async fn run(mut self, mut shutdown: watch::Receiver<()>) -> Result<()> {
         async move {
             info!("Starting background sync engine");
 
@@ -334,29 +382,58 @@ impl BackgroundSync {
             connection_check.tick().await;
             settings_check.tick().await;
 
+            let mut dials = JoinSet::new();
+            let mut requests = JoinSet::new();
             loop {
                 tokio::select! {
+                    _ = shutdown.changed() => break,
+
                     // Handle commands from frontend
-                    Some(cmd) = self.command_rx.recv() => {
-                        if let Err(e) = self.handle_command(cmd).await {
-                            // Log errors but continue running - background sync should be resilient
-                            tracing::error!("Background sync command error: {e}");
+                    command = self.command_rx.recv() => {
+                        match command {
+                            None => break,
+                            Some(cmd @ (SyncCommand::Flush { .. } | SyncCommand::SyncWithPeer { .. })) => {
+                                if interrupted(&mut shutdown, self.handle_command(cmd, &mut dials, &mut requests)).await {
+                                    break;
+                                }
+                            }
+                            // Leave transport lifecycle commands to finish rather than
+                            // interrupting a listener halfway through start or stop.
+                            Some(cmd) => self.handle_command(cmd, &mut dials, &mut requests).await,
+                        }
+                    }
+
+                    Some(result) = dials.join_next(), if !dials.is_empty() => {
+                        if let Err(e) = result {
+                            tracing::error!("Background sync dial task failed: {e}");
+                        }
+                    }
+
+                    Some(result) = requests.join_next(), if !requests.is_empty() => {
+                        if let Err(e) = result {
+                            tracing::error!("Background sync request task failed: {e}");
                         }
                     }
 
                     // Drain sync queue (batched entries)
                     _ = queue_check.tick() => {
-                        self.process_queue().await;
+                        if interrupted(&mut shutdown, self.process_queue()).await {
+                            break;
+                        }
                     }
 
                     // Periodic sync with all peers
                     _ = periodic_sync.tick() => {
-                        self.periodic_sync_all_peers().await;
+                        if interrupted(&mut shutdown, self.periodic_sync_all_peers()).await {
+                            break;
+                        }
                     }
 
                     // Process retry queue
                     _ = retry_check.tick() => {
-                        self.process_retry_queue().await;
+                        if interrupted(&mut shutdown, self.process_retry_queue()).await {
+                            break;
+                        }
                     }
 
                     // Check and reconnect disconnected peers
@@ -375,30 +452,29 @@ impl BackgroundSync {
                                 periodic_sync.tick().await; // Skip initial tick
                             }
                     }
-
-                    // Channel closed, shutdown
-                    else => {
-                        // Normal shutdown when channel closes
-                        info!("Background sync engine shutting down");
-                        break;
-                    }
                 }
             }
+
+            info!("Background sync engine shutting down");
+            self.queue.close();
+            drop(self.command_rx);
+            dials.abort_all();
+            requests.shutdown().await;
+            dials.shutdown().await;
+            self.transport_manager.stop_all_servers().await
         }
         .instrument(info_span!("background_sync"))
         .await
     }
 
     /// Handle a single command from the frontend
-    async fn handle_command(&mut self, command: SyncCommand) -> Result<()> {
+    async fn handle_command(
+        &mut self,
+        command: SyncCommand,
+        dials: &mut JoinSet<()>,
+        requests: &mut JoinSet<()>,
+    ) {
         match command {
-            SyncCommand::SendEntries { peer, entries } => {
-                if let Err(e) = self.send_to_peer(&peer, entries.clone()).await {
-                    let now_ms = self.instance().map(|i| i.clock().now_millis()).unwrap_or(0);
-                    self.add_to_retry_queue(peer, entries, e, now_ms);
-                }
-            }
-
             SyncCommand::SyncWithPeer { peer } => {
                 if let Err(e) = self.sync_with_peer(&peer).await {
                     // Log sync failure but don't crash the background engine
@@ -446,8 +522,25 @@ impl BackgroundSync {
                 span,
                 address,
                 cancel,
-                response,
+                mut response,
             } => {
+                if response.is_closed() || cancel.has_changed().is_err() {
+                    return;
+                }
+                while let Some(result) = dials.try_join_next() {
+                    if let Err(e) = result {
+                        tracing::error!("Background sync dial task failed: {e}");
+                    }
+                }
+                // Never wait for a slot on the command loop or spawn a waiter.
+                let permit = match Self::try_admit_dial(&self.dial_budget) {
+                    Ok(permit) => permit,
+                    Err(error) => {
+                        let _ = response.send(Err(error));
+                        return;
+                    }
+                };
+
                 // Served off the loop, for the same reason as SendRequest
                 // below: a handshake is aimed at a peer this engine has never
                 // reached, which is precisely the peer most likely not to be
@@ -459,9 +552,9 @@ impl BackgroundSync {
                         #[cfg(any(test, feature = "testing"))]
                         crate::sync::dial_testing::record(&attempt);
                         let addr_info = address.clone();
-                        tokio::spawn(
+                        dials.spawn(
                             async move {
-                                tokio::select! {
+                                let result = tokio::select! {
                                     // Check the race first: a dial whose race is
                                     // already over never starts, instead of
                                     // opening a connection it is about to drop.
@@ -474,16 +567,21 @@ impl BackgroundSync {
                                             address = ?addr_info,
                                             "Dial abandoned: another address won the race"
                                         );
+                                        None
                                     }
-                                    result = conn::run_handshake(ctx, address) => {
-                                        let _ = response.send(result);
-                                    }
+                                    () = response.closed() => None,
+                                    result = conn::run_handshake(ctx, address) => Some(result),
+                                };
+                                drop(permit);
+                                if let Some(result) = result {
+                                    let _ = response.send(result);
                                 }
                             }
                             .instrument(span),
                         );
                     }
                     Err(e) => {
+                        drop(permit);
                         let _ = response.send(Err(e));
                     }
                 }
@@ -493,41 +591,59 @@ impl BackgroundSync {
                 span,
                 address,
                 request,
-                response,
+                recipient,
+                mut response,
             } => {
-                // Serve this from a task of its own rather than inline.
-                //
-                // Commands are handled one at a time, so awaiting a request
-                // here holds the engine for as long as the peer takes to
-                // answer — and a peer that accepts a connection and then goes
-                // quiet takes the full transport deadline. Every other
-                // request, the queue drain and the retry queue all wait behind
-                // it, so a deployment carrying a few retired peers starves the
-                // live ones. That presents as "everything times out", which
-                // reads as a local fault rather than as one absent peer.
-                //
-                // The transport handle is owned, so the task borrows nothing
-                // from the engine and the loop is free immediately.
+                if response.is_closed() {
+                    return;
+                }
+                while let Some(result) = requests.try_join_next() {
+                    if let Err(e) = result {
+                        tracing::error!("Background sync request task failed: {e}");
+                    }
+                }
+                // Do not wait for capacity on the command loop: slow peers
+                // must not prevent the engine from processing Shutdown.
+                if requests.len() >= MAX_CONCURRENT_REQUESTS {
+                    let _ = response.send(Err(SyncError::RequestOverloaded.into()));
+                    return;
+                }
+
                 match self.transport_manager.handle_for_address(&address) {
                     Some(transport) => {
                         let instance = self.instance.clone();
-                        tokio::spawn(
+                        let cache = self.settings_cache.clone();
+                        let dial_budget = Arc::clone(&self.dial_budget);
+                        requests.spawn(
                             async move {
                                 debug!(address = ?address, "Sending sync request");
-                                let result = async {
-                                    if let SyncRequest::SendEntries(entries) = request.as_ref() {
-                                        let instance =
-                                            instance.upgrade().ok_or(SyncError::InstanceDropped)?;
-                                        super::utils::require_verified_entries(
-                                            instance.require_local_engine()?.as_ref(),
-                                            entries,
-                                        )
-                                        .await?;
+                                let send = async {
+                                    match *request {
+                                        SyncRequest::SendEntries(entries) => {
+                                            let instance = instance
+                                                .upgrade()
+                                                .ok_or(SyncError::InstanceDropped)?;
+                                            outbound::send_to_address(
+                                                &instance,
+                                                &cache,
+                                                transport.as_ref(),
+                                                &address,
+                                                entries,
+                                                recipient.as_ref(),
+                                                || Self::try_admit_dial(&dial_budget),
+                                            )
+                                            .await
+                                        }
+                                        request => transport.send_request(&address, &request).await,
                                     }
-                                    transport.send_request(&address, &request).await
+                                };
+                                tokio::select! {
+                                    biased;
+                                    () = response.closed() => {}
+                                    result = send => {
+                                        let _ = response.send(result);
+                                    }
                                 }
-                                .await;
-                                let _ = response.send(result);
                             }
                             .instrument(span),
                         );
@@ -540,72 +656,59 @@ impl BackgroundSync {
             }
 
             SyncCommand::Flush { response } => {
-                // Process retry queue first (old failures), then main queue (new entries)
-                // This avoids double-trying entries that fail in process_queue
-                let retry_failures = self.flush_retry_queue().await;
-                let queue_failures = self.process_queue().await;
-
-                // Report error if any failures occurred
-                let result = match (retry_failures, queue_failures) {
-                    (0, 0) => Ok(()),
-                    (r, q) => Err(SyncError::Network(format!(
-                        "Flush had failures: {r} from retry queue, {q} from new entries"
-                    ))
-                    .into()),
-                };
-                let _ = response.send(result);
-            }
-
-            SyncCommand::Shutdown => {
-                // Shutdown command received - exit cleanly
-                return Err(SyncError::Network("Shutdown requested".to_string()).into());
+                let _ = response.send(self.flush_queues().await);
             }
         }
-        Ok(())
     }
 
-    /// Select among already-filtered outbound addresses, proving the expected identity.
+    /// Select among already-filtered outbound addresses. Protected sends keep
+    /// the exact connection on which the expected recipient proved its key.
     async fn select_route(
         &self,
         addresses: &[Address],
         expected: &PublicKey,
+        prove_recipient: bool,
         operation: &mut SyncOperation,
-    ) -> Result<(Arc<dyn SyncTransport>, Address)> {
-        let (transport, address, _) = super::route::race_routes(
+    ) -> Result<SelectedRoute> {
+        let ((transport, channel), address, _) = super::route::race_routes(
             addresses,
             Some(expected),
             operation,
             |address| {
-                let ctx = self.handshake_ctx(&address).ok()?;
-                let transport = Arc::clone(&ctx.transport);
+                let admitted = match Self::try_admit_dial(&self.dial_budget) {
+                    Ok(permit) => Ok((permit, self.handshake_ctx(&address).ok()?)),
+                    Err(error) => Err(error),
+                };
                 Some(async move {
-                    conn::run_handshake(ctx, address)
-                        .await
-                        .map(|peer| (transport, peer))
+                    let (_permit, ctx) = admitted?;
+                    let transport = Arc::clone(&ctx.transport);
+                    let (peer, channel) = if prove_recipient {
+                        let instance = ctx.instance.upgrade().ok_or(SyncError::InstanceDropped)?;
+                        let channel = outbound::connect_recipient(
+                            transport.as_ref(),
+                            &address,
+                            instance.id(),
+                            expected,
+                        )
+                        .await?;
+                        (expected.clone(), Some(channel))
+                    } else {
+                        (conn::run_handshake(ctx, address).await?, None)
+                    };
+                    Ok(((transport, channel), peer))
                 })
             },
             SyncError::InvalidAddress("No matching transport for any address".into()),
         )
         .await?;
-        Ok((transport, address))
+        Ok(SelectedRoute {
+            transport,
+            address,
+            channel,
+        })
     }
 
-    /// Send specific entries to a peer without duplicate filtering.
-    ///
-    /// This method performs direct entry transmission and is used by:
-    /// - `SendEntries` commands from the frontend (caller handles filtering)
-    /// - `sync_tree_with_peer()` after smart duplicate prevention analysis
-    ///
-    /// # Design Note
-    ///
-    /// This method does NOT perform duplicate prevention - that responsibility
-    /// lies with the caller. The background sync's smart duplicate prevention
-    /// happens in `sync_tree_with_peer()` via tip comparison, while direct
-    /// `SendEntries` commands trust the caller to send appropriate entries.
-    ///
-    /// # Error Handling
-    ///
-    /// Failed sends are automatically added to the retry queue with exponential backoff.
+    /// Attempt one batch. The queue owns deduplication and retry policy.
     #[tracing::instrument(skip_all, fields(peer = %peer, entry_count = entries.len()))]
     async fn send_to_peer(&self, peer: &PeerId, entries: Vec<Entry>) -> Result<()> {
         let mut operation = SyncOperation::new("send_entries");
@@ -620,29 +723,30 @@ impl BackgroundSync {
                     .await?
             }; // Transaction is dropped here
 
-            let (transport, address) = self
-                .select_route(&addresses, peer.public_key(), &mut operation)
-                .await?;
-            super::utils::require_verified_entries(
-                self.instance()?.require_local_engine()?.as_ref(),
+            let instance = self.instance()?;
+            let expected = peer.public_key();
+            let proof = outbound::requires_recipient_proof(
+                &instance,
+                &self.settings_cache,
                 &entries,
+                Some(expected),
             )
             .await?;
-            let request = SyncRequest::SendEntries(entries);
-            let response = transport.send_request(&address, &request).await?;
+            let route = self
+                .select_route(&addresses, expected, proof, &mut operation)
+                .await?;
+            let count = entries.len();
+            let response = outbound::send_entries(
+                &instance,
+                &self.settings_cache,
+                route.transport.as_ref(),
+                &route.address,
+                entries,
+                route.channel.as_ref(),
+            )
+            .await?;
 
-            match response {
-                SyncResponse::Ack | SyncResponse::Count(_) => Ok(()),
-                SyncResponse::Error(msg) => Err(SyncError::SyncProtocolError(format!(
-                    "Peer {peer} returned error: {msg}"
-                ))
-                .into()),
-                _ => Err(SyncError::UnexpectedResponse {
-                    expected: "Ack or Count",
-                    actual: format!("{response:?}"),
-                }
-                .into()),
-            }
+            outbound::validate_send_entries_receipt(response, count)
         }
         .instrument(span)
         .await;
@@ -650,135 +754,164 @@ impl BackgroundSync {
         result
     }
 
-    /// Add failed send to retry queue
-    fn add_to_retry_queue(&mut self, peer: PeerId, entries: Vec<Entry>, error: Error, now_ms: u64) {
-        // Log send failure and add to retry queue
-        tracing::warn!("Failed to send to {peer}: {error}. Adding to retry queue.");
-        self.retry_queue.push(RetryEntry {
-            peer,
-            entries,
-            attempts: 1,
-            last_attempt_ms: now_ms,
-        });
+    async fn process_queue(&self) {
+        self.process_queue_round(&self.queue, None, MAX_BATCHES_PER_TICK)
+            .await;
     }
 
-    /// Process entries from the sync queue, batching by peer.
-    ///
-    /// Drains the queue and sends entries to each peer. Failed sends
-    /// are added to the retry queue with exponential backoff.
-    /// Returns the number of peers that failed to receive entries.
-    async fn process_queue(&mut self) -> usize {
-        let batches = self.queue.drain();
-        if batches.is_empty() {
-            return 0;
-        }
+    async fn process_retry_queue(&self) {
+        let now_ms = self
+            .instance()
+            .map(|i| i.clock().now_millis())
+            .unwrap_or(u64::MAX);
+        self.process_queue_round(&self.retry_queue, Some(now_ms), MAX_BATCHES_PER_TICK)
+            .await;
+    }
 
-        let instance = match self.instance() {
-            Ok(i) => i,
-            Err(e) => {
-                tracing::warn!("Failed to get instance for queue processing: {e}");
-                return batches.len(); // All batches failed
+    /// Give each group at most one turn, skipping groups still in backoff
+    /// without using up a batch slot. Returns the number of IDs kept for retry;
+    /// discarded IDs are accounted for separately, even across ticks.
+    async fn process_queue_round(
+        &self,
+        source: &SyncQueue,
+        now_ms: Option<u64>,
+        max_batches: usize,
+    ) -> usize {
+        let mut batches = 0;
+        let mut retrying = 0;
+        for _ in 0..source.group_count() {
+            if batches == max_batches {
+                break;
             }
-        };
-
-        let mut failures = 0;
-        for (peer, entry_ids) in batches {
-            // Fetch entries from backend
-            let mut entries = Vec::with_capacity(entry_ids.len());
-            for (entry_id, _tree_id) in &entry_ids {
-                match instance.backend().get(entry_id).await {
-                    Ok(entry) => entries.push(entry),
-                    Err(e) => {
-                        tracing::warn!("Failed to fetch entry {entry_id} for peer {peer}: {e}");
-                    }
-                }
-            }
-
-            if entries.is_empty() {
+            let Some(batch) = source.front_batch(now_ms) else {
+                break;
+            };
+            if batch.ids.is_empty() {
+                source.advance(&[]);
                 continue;
             }
-
-            // Send batched entries to peer
-            if let Err(e) = self.send_to_peer(&peer, entries.clone()).await {
-                let now_ms = instance.clock().now_millis();
-                self.add_to_retry_queue(peer, entries, e, now_ms);
-                failures += 1;
-            }
+            batches += 1;
+            retrying += self.process_queue_batch(source, batch).await;
         }
-        failures
+        retrying
     }
 
-    /// Process retry queue with exponential backoff
-    async fn process_retry_queue(&mut self) {
-        let now_ms = self.instance().map(|i| i.clock().now_millis()).unwrap_or(0);
-        let mut still_failed = Vec::new();
-
-        // Take the retry queue to avoid borrowing issues
-        let retry_queue = std::mem::take(&mut self.retry_queue);
-
-        // Process entries that are ready for retry
-        for mut entry in retry_queue {
-            // Backoff in milliseconds: 2^attempts * 1000ms, max 64 seconds
-            let backoff_ms = 2u64.pow(entry.attempts.min(6)) * 1000;
-            let elapsed_ms = now_ms.saturating_sub(entry.last_attempt_ms);
-
-            if elapsed_ms >= backoff_ms {
-                // Try sending again
-                if let Err(_e) = self.send_to_peer(&entry.peer, entry.entries.clone()).await {
-                    entry.attempts += 1;
-                    entry.last_attempt_ms = now_ms;
-
-                    if entry.attempts < 10 {
-                        // Max 10 attempts
-                        still_failed.push(entry);
-                    } else {
-                        // Max retries exceeded - give up on this batch
-                        tracing::error!("Giving up on sending to {} after 10 attempts", entry.peer);
+    async fn process_queue_batch(&self, source: &SyncQueue, batch: Group) -> usize {
+        let Group { peer, tree, ids } = batch;
+        let backend = match self.instance().and_then(|i| i.require_local_engine()) {
+            Ok(backend) => backend,
+            Err(error) => {
+                tracing::warn!(%peer, %tree, %error, "Cannot load sync batch");
+                source.record_discarded(ids.len());
+                source.advance(&ids);
+                return 0;
+            }
+        };
+        let mut entries = Vec::new();
+        let mut sending = Vec::new();
+        let mut remaining = MAX_BATCH_BYTES;
+        let mut consumed = 0;
+        for pending in &ids {
+            let id = &pending.id;
+            // A duplicate new offer must not bypass a pending retry's backoff.
+            if pending.attempts == 0 && self.retry_queue.contains(&peer, &tree, id) {
+                consumed += 1;
+                continue;
+            }
+            let loaded = backend
+                .get_bounded(id, remaining)
+                .await
+                .and_then(|(entry, _)| {
+                    let size = entry.bounded_canonical_len(remaining).ok_or(
+                        BackendError::EntryTooLarge {
+                            max_bytes: remaining,
+                        },
+                    )?;
+                    if entry.id_ref() != id || entry.root().unwrap_or_else(|| id.clone()) != tree {
+                        return Err(SyncError::InvalidEntry(format!(
+                            "queued entry {id} does not match its ID or database {tree}"
+                        ))
+                        .into());
                     }
-                } else {
-                    // Successfully retried after failure
+                    Ok((entry, size))
+                });
+            match loaded {
+                Ok((entry, size)) => {
+                    entries.push(entry);
+                    sending.push(pending);
+                    remaining -= size;
+                }
+                Err(Error::Backend(error))
+                    if !entries.is_empty()
+                        && matches!(*error, BackendError::EntryTooLarge { .. }) =>
+                {
+                    // Leave this ID at the head of its group for a fresh budget.
+                    break;
+                }
+                Err(error) => {
+                    tracing::warn!(%peer, %tree, %id, %error, "Discarding queued sync entry");
+                    source.record_discarded(1);
+                }
+            }
+            consumed += 1;
+        }
+
+        let result = if entries.is_empty() {
+            Ok(())
+        } else {
+            self.send_to_peer(&peer, entries).await
+        };
+        source.advance(&ids[..consumed]);
+        let Err(error) = result else {
+            return 0;
+        };
+        tracing::warn!(%peer, %tree, %error, "Queued sync send failed");
+        let retryable = error.is_network_error()
+            || matches!(&error, Error::Sync(e) if matches!(**e, SyncError::RequestOverloaded));
+        let now_ms = self.instance().map(|i| i.clock().now_millis()).unwrap_or(0);
+        let mut retrying = 0;
+        for pending in sending {
+            let attempts = pending.attempts + 1;
+            if retryable && attempts < MAX_SEND_ATTEMPTS {
+                let backoff_ms = 2u64.pow(attempts.min(6)) * 1000;
+                if self.retry_queue.push(
+                    &peer,
+                    &tree,
+                    PendingId {
+                        id: pending.id.clone(),
+                        attempts,
+                        ready_at_ms: now_ms.saturating_add(backoff_ms),
+                    },
+                ) {
+                    retrying += 1;
                 }
             } else {
-                // Not ready for retry yet
-                still_failed.push(entry);
+                source.record_discarded(1);
             }
         }
-
-        self.retry_queue = still_failed;
+        retrying
     }
 
-    /// Flush retry queue immediately, ignoring backoff timers.
-    /// Returns the number of entries that still failed after retry.
-    async fn flush_retry_queue(&mut self) -> usize {
-        let mut still_failed = Vec::new();
-        let now_ms = self.instance().map(|i| i.clock().now_millis()).unwrap_or(0);
-
-        // Take the retry queue to process
-        let retry_queue = std::mem::take(&mut self.retry_queue);
-
-        // Try sending each entry immediately (ignore backoff)
-        for mut retry_entry in retry_queue {
-            if let Err(_e) = self
-                .send_to_peer(&retry_entry.peer, retry_entry.entries.clone())
-                .await
-            {
-                retry_entry.attempts += 1;
-                retry_entry.last_attempt_ms = now_ms;
-
-                if retry_entry.attempts < 10 {
-                    still_failed.push(retry_entry);
-                } else {
-                    tracing::error!(
-                        "Giving up on sending to {} after 10 attempts",
-                        retry_entry.peer
-                    );
-                }
+    async fn flush_queues(&self) -> FlushReport {
+        // Snapshot both queues once. Try old failures first (ignoring backoff),
+        // and never reattempt work rescheduled by this flush.
+        let mut queued = self.queue.snapshot();
+        let mut retries = self.retry_queue.snapshot();
+        queued.remove_retried_from_snapshot(&mut retries);
+        let mut retrying = 0usize;
+        let mut discarded = 0usize;
+        for source in [&retries, &queued] {
+            while source.group_count() != 0 {
+                retrying += self.process_queue_round(source, None, usize::MAX).await;
             }
+            discarded = discarded.saturating_add(source.take_discarded());
         }
-
-        let failed_count = still_failed.len();
-        self.retry_queue = still_failed;
-        failed_count
+        discarded = discarded.saturating_add(self.retry_queue.take_discarded());
+        FlushReport {
+            queue: Arc::clone(&self.queue),
+            discarded,
+            retrying,
+        }
     }
 
     /// Perform periodic sync with all active peers
@@ -869,43 +1002,16 @@ impl BackgroundSync {
             // Race bounded handshakes to select one route. Other successful
             // handshakes may finish registration, but only the selected route
             // continues into the tree exchange.
-            let (_transport, address) = self
-                .select_route(&addresses, peer_id.public_key(), &mut operation)
-                .await?;
+            let address = self
+                .select_route(&addresses, peer_id.public_key(), false, &mut operation)
+                .await?
+                .address;
 
             info!(peer = %peer_id, tree_count = sync_trees.len(), "Synchronizing trees with peer");
 
-            let tree_count = sync_trees.len();
-            let mut synced_any = false;
-            for (index, tree_id) in sync_trees.iter().enumerate() {
-                let result = self.sync_tree_with_peer(peer_id, tree_id, &address).await;
-                operation.tree_result(&result);
-                let Err(e) = result else {
-                    synced_any = true;
-                    continue;
-                };
-
-                tracing::error!("Failed to sync tree {tree_id} with peer {peer_id}: {e}");
-
-                // A failure that is about the peer rather than about this tree
-                // ends the walk. Every remaining tree would fail the same way,
-                // each paying a full deadline to establish what this one just
-                // established, so a peer that is down costs one round trip
-                // rather than one per tree registered against it.
-                //
-                // Any other failure is about this tree alone: the peer answered,
-                // so the trees behind it are still worth attempting. Keeping
-                // that distinction is what lets the walk stop early without a
-                // single broken tree stalling every tree behind it.
-                if e.is_network_error() {
-                    debug!(
-                        peer = %peer_id,
-                        skipped = tree_count - index - 1,
-                        "Peer stopped answering; ending the tree walk"
-                    );
-                    break;
-                }
-            }
+            let synced_any = self
+                .sync_peer_trees(peer_id, &address, &sync_trees, &mut operation)
+                .await;
 
             // A round that moved at least one tree is the peer answering, which
             // is the fact `SyncStatus.last_sync` reports. A round in which every
@@ -922,6 +1028,38 @@ impl BackgroundSync {
         .await;
         operation.finish(&result);
         result
+    }
+
+    async fn sync_peer_trees(
+        &self,
+        peer_id: &PeerId,
+        address: &Address,
+        trees: &[ID],
+        operation: &mut SyncOperation,
+    ) -> bool {
+        let mut synced_any = false;
+        for (index, tree_id) in trees.iter().enumerate() {
+            let result = self.sync_tree_with_peer(peer_id, tree_id, address).await;
+            operation.tree_result(&result);
+            let Err(e) = result else {
+                synced_any = true;
+                continue;
+            };
+            tracing::error!("Failed to sync tree {tree_id} with peer {peer_id}: {e}");
+
+            // Stop paying per-tree deadlines once the peer stops answering.
+            // A tree-local rejection (including an oversized response) does
+            // not tell us anything about the remaining trees.
+            if e.is_network_error() {
+                debug!(
+                    peer = %peer_id,
+                    skipped = trees.len() - index - 1,
+                    "Peer stopped answering; ending the tree walk"
+                );
+                break;
+            }
+        }
+        synced_any
     }
 
     /// Sync a specific tree with a peer using smart duplicate prevention.
@@ -1020,9 +1158,10 @@ impl BackgroundSync {
             let report = match response {
                 SyncResponse::Bootstrap(bootstrap_response) => {
                     info!(peer = %peer_id, tree = %tree_id, entry_count = bootstrap_response.all_entries.len() + 1, "Received bootstrap response");
-                    self.handle_bootstrap_response(bootstrap_response).await?
+                    self.handle_bootstrap_response(tree_id, bootstrap_response).await?
                 }
                 SyncResponse::Incremental(incremental_response) => {
+                    validate_incremental_response_tree(tree_id, &incremental_response)?;
                     debug!(peer = %peer_id, tree = %tree_id,
                            their_tips = incremental_response.their_tips.len(),
                            missing_count = incremental_response.missing_entries.len(),
@@ -1092,7 +1231,6 @@ impl BackgroundSync {
             }
             None => {
                 self.transport_manager.stop_all_servers().await?;
-                tracing::info!("All sync servers stopped");
             }
         }
         Ok(())
@@ -1101,12 +1239,666 @@ impl BackgroundSync {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
+    use super::periodic_tests::LocalPeer;
+    use super::*;
     use crate::{
-        Error,
-        sync::error::{SyncError, TimeoutPhase},
+        NewAccount,
+        auth::{
+            AuthKey, Permission,
+            crypto::{PrivateKey, create_challenge_response},
+        },
+        backend::database::InMemory,
+        crdt::Doc,
+        sync::{
+            Sync,
+            error::TimeoutPhase,
+            handler::SyncHandler,
+            protocol::{HandshakeResponse, PROTOCOL_VERSION},
+            transports::AuthenticatedSyncConnection,
+        },
     };
+    use std::{net::TcpListener, sync::Mutex};
+    use tokio::time::timeout;
+
+    const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    const SEND_DEADLINE: Duration = Duration::from_secs(30);
+
+    struct StalledTransport {
+        started: mpsc::UnboundedSender<oneshot::Receiver<()>>,
+        key: PrivateKey,
+        listener: Mutex<Option<TcpListener>>,
+    }
+    type StartedRequests = mpsc::UnboundedReceiver<oneshot::Receiver<()>>;
+
+    impl StalledTransport {
+        async fn stall<T>(&self) -> Result<T> {
+            let (_in_flight, dropped) = oneshot::channel();
+            self.started.send(dropped).unwrap();
+            tokio::time::sleep(SEND_DEADLINE).await;
+            Err(SyncError::Network("test send deadline elapsed".into()).into())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SyncTransport for StalledTransport {
+        fn transport_type(&self) -> &'static str {
+            "lifecycle-test"
+        }
+
+        fn can_handle_address(&self, address: &Address) -> bool {
+            address.transport_type == self.transport_type()
+        }
+
+        async fn send_request(
+            &self,
+            address: &Address,
+            request: &SyncRequest,
+        ) -> Result<SyncResponse> {
+            match request {
+                SyncRequest::Handshake(request) if address.address != "stalled-dial" => {
+                    return Ok(SyncResponse::Handshake(HandshakeResponse {
+                        device_id: self.key.public_key(),
+                        public_key: self.key.public_key(),
+                        display_name: None,
+                        protocol_version: PROTOCOL_VERSION,
+                        challenge_response: create_challenge_response(
+                            &request.challenge,
+                            &self.key,
+                        ),
+                        new_challenge: Vec::new(),
+                        available_trees: Vec::new(),
+                    }));
+                }
+                SyncRequest::Handshake(_)
+                | SyncRequest::SendEntries(_)
+                | SyncRequest::SyncTree(_) => {}
+                other => panic!("unexpected lifecycle request: {other:?}"),
+            }
+            self.stall().await
+        }
+
+        async fn connect_authenticated(
+            &self,
+            _: &Address,
+            _: &PublicKey,
+        ) -> Result<Option<Box<dyn AuthenticatedSyncConnection>>> {
+            self.stall().await
+        }
+
+        async fn start_server(&self, _: Arc<dyn SyncHandler>) -> Result<()> {
+            *self.listener.lock().unwrap() = Some(TcpListener::bind("127.0.0.1:0").unwrap());
+            Ok(())
+        }
+
+        async fn stop_server(&self) -> Result<()> {
+            assert!(self.listener.lock().unwrap().take().is_some());
+            Ok(())
+        }
+
+        fn is_server_running(&self) -> bool {
+            self.listener.lock().unwrap().is_some()
+        }
+
+        fn get_server_address(&self) -> Result<String> {
+            Ok(self
+                .listener
+                .lock()
+                .unwrap()
+                .as_ref()
+                .ok_or(SyncError::ServerNotRunning)?
+                .local_addr()
+                .unwrap()
+                .to_string())
+        }
+    }
+
+    async fn start_stalled_engine() -> Result<(Instance, Sync, PublicKey, StartedRequests)> {
+        let (instance, _) =
+            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
+                .await?;
+        let sync = Sync::new(instance.clone()).await?;
+        let (started, requests) = mpsc::unbounded_channel();
+        let key = PrivateKey::generate();
+        let peer = key.public_key();
+        sync.add_transport(
+            "stalled",
+            Box::new(StalledTransport {
+                started,
+                key,
+                listener: Mutex::new(None),
+            }),
+        )
+        .await?;
+        sync.register_peer(&peer, None).await?;
+        sync.add_peer_address(&peer, Address::new("lifecycle-test", "stalled"))
+            .await?;
+        Ok((instance, sync, peer, requests))
+    }
+
+    async fn reverse_send(sync: &Sync) -> oneshot::Receiver<Result<SyncResponse>> {
+        let (response, receiver) = oneshot::channel();
+        timeout(
+            LIFECYCLE_TIMEOUT,
+            sync.background_tx
+                .get()
+                .unwrap()
+                .send(SyncCommand::SendRequest {
+                    span: tracing::Span::none(),
+                    address: Address::new("lifecycle-test", "stalled"),
+                    request: Box::new(SyncRequest::SendEntries(Vec::new())),
+                    recipient: None,
+                    response,
+                }),
+        )
+        .await
+        .expect("engine stopped receiving commands")
+        .unwrap();
+        receiver
+    }
+
+    async fn entered(started: &mut StartedRequests) -> oneshot::Receiver<()> {
+        timeout(LIFECYCLE_TIMEOUT, started.recv())
+            .await
+            .expect("sync request did not reach transport")
+            .unwrap()
+    }
+
+    async fn stalled_dial(
+        sync: &Sync,
+    ) -> (watch::Sender<()>, oneshot::Receiver<Result<PublicKey>>) {
+        let (race, cancel) = watch::channel(());
+        let (response, caller) = oneshot::channel();
+        timeout(
+            LIFECYCLE_TIMEOUT,
+            sync.background_tx
+                .get()
+                .unwrap()
+                .send(SyncCommand::ConnectToPeer {
+                    span: tracing::Span::none(),
+                    address: Address::new("lifecycle-test", "stalled-dial"),
+                    cancel,
+                    response,
+                }),
+        )
+        .await
+        .expect("engine stopped receiving commands")
+        .unwrap();
+        (race, caller)
+    }
+
+    async fn dial_stopped(transport: oneshot::Receiver<()>) {
+        assert!(
+            timeout(LIFECYCLE_TIMEOUT, transport)
+                .await
+                .expect("dial did not release its transport I/O")
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn foreground_and_background_dials_share_capacity() -> Result<()> {
+        let mut local = LocalPeer::new().await?;
+        let engine = &mut local.engine;
+        let (started, mut entered_transport) = mpsc::unbounded_channel();
+        let key = PrivateKey::generate();
+        let peer = key.public_key();
+        engine.transport_manager.add(
+            "stalled",
+            Arc::new(StalledTransport {
+                started,
+                key,
+                listener: Mutex::new(None),
+            }),
+        );
+        let stalled = Address::new("lifecycle-test", "stalled-dial");
+        let healthy = [Address::new("lifecycle-test", "healthy")];
+        let mut dials = JoinSet::new();
+        let mut requests = JoinSet::new();
+        let mut active = Vec::new();
+        for _ in 0..127 {
+            let (race, cancel) = watch::channel(());
+            let (response, caller) = oneshot::channel();
+            engine
+                .handle_command(
+                    SyncCommand::ConnectToPeer {
+                        span: tracing::Span::none(),
+                        address: stalled.clone(),
+                        cancel,
+                        response,
+                    },
+                    &mut dials,
+                    &mut requests,
+                )
+                .await;
+            active.push((race, caller, entered(&mut entered_transport).await));
+        }
+
+        let proof_transport = {
+            let mut proof_operation = SyncOperation::new("proof");
+            let addresses = [stalled];
+            let proof = engine.select_route(&addresses, &peer, true, &mut proof_operation);
+            tokio::pin!(proof);
+            let transport = tokio::select! {
+                _ = &mut proof => panic!("recipient proof did not stall"),
+                transport = entered(&mut entered_transport) => transport,
+            };
+            let mut operation = SyncOperation::new("periodic");
+            let result = timeout(
+                LIFECYCLE_TIMEOUT,
+                engine.select_route(&healthy, &peer, false, &mut operation),
+            )
+            .await
+            .expect("saturated route waited for capacity");
+            assert!(
+                matches!(result, Err(Error::Sync(e)) if matches!(*e, SyncError::RequestOverloaded)),
+                "background route bypassed the shared dial budget"
+            );
+            transport
+        };
+        dial_stopped(proof_transport).await;
+
+        let mut operation = SyncOperation::new("periodic");
+        let route = timeout(
+            LIFECYCLE_TIMEOUT,
+            engine.select_route(&healthy, &peer, false, &mut operation),
+        )
+        .await
+        .expect("route did not recover after proof cancellation")?;
+        assert_eq!(route.address, healthy[0]);
+        dials.shutdown().await;
+        Ok(())
+    }
+
+    async fn dispatch_send(
+        engine: &mut BackgroundSync,
+        dials: &mut JoinSet<()>,
+        requests: &mut JoinSet<()>,
+        address: Address,
+        entries: Vec<Entry>,
+        recipient: Option<PublicKey>,
+    ) -> oneshot::Receiver<Result<SyncResponse>> {
+        let (response, caller) = oneshot::channel();
+        engine
+            .handle_command(
+                SyncCommand::SendRequest {
+                    span: tracing::Span::none(),
+                    address,
+                    request: Box::new(SyncRequest::SendEntries(entries)),
+                    recipient,
+                    response,
+                },
+                dials,
+                requests,
+            )
+            .await;
+        caller
+    }
+
+    #[tokio::test]
+    async fn direct_and_reverse_sends_share_route_dial_capacity() -> Result<()> {
+        let mut local = LocalPeer::new().await?;
+        let engine = &mut local.engine;
+        let (started, mut entered_transport) = mpsc::unbounded_channel();
+        let key = PrivateKey::generate();
+        let peer = key.public_key();
+        engine.transport_manager.add(
+            "stalled",
+            Arc::new(StalledTransport {
+                started,
+                key,
+                listener: Mutex::new(None),
+            }),
+        );
+
+        let instance = engine.instance()?;
+        let db = Database::create(&instance, instance.signing_key()?.clone(), Doc::new()).await?;
+        let tx = db.new_transaction().await?;
+        tx.get_settings()?
+            .set_auth_key(&peer, AuthKey::active(None, Permission::Read))
+            .await?;
+        tx.commit().await?;
+        let protected = db.get_all_entries().await?;
+        assert!(!protected.is_empty());
+
+        // Leave just one slot to exercise contention without stalling 127 tasks.
+        let _reserved = engine
+            .dial_budget
+            .clone()
+            .try_acquire_many_owned(u32::try_from(MAX_CONCURRENT_DIALS - 1).unwrap())
+            .unwrap();
+        let stalled = Address::new("lifecycle-test", "stalled-dial");
+        let healthy = [Address::new("lifecycle-test", "healthy")];
+        let mut dials = JoinSet::new();
+        let mut requests = JoinSet::new();
+        let (_race, cancel) = watch::channel(());
+        let (response, dial_caller) = oneshot::channel();
+        engine
+            .handle_command(
+                SyncCommand::ConnectToPeer {
+                    span: tracing::Span::none(),
+                    address: stalled.clone(),
+                    cancel,
+                    response,
+                },
+                &mut dials,
+                &mut requests,
+            )
+            .await;
+        let dial = entered(&mut entered_transport).await;
+        for (entries, recipient) in [(Vec::new(), None), (protected.clone(), Some(peer.clone()))] {
+            let caller = dispatch_send(
+                engine,
+                &mut dials,
+                &mut requests,
+                stalled.clone(),
+                entries,
+                recipient,
+            )
+            .await;
+            tokio::select! {
+                result = timeout(LIFECYCLE_TIMEOUT, caller) => assert!(
+                    matches!(result.unwrap().unwrap(), Err(Error::Sync(e)) if matches!(*e, SyncError::RequestOverloaded))
+                ),
+                _ = entered(&mut entered_transport) => panic!("saturated send reached transport"),
+            }
+        }
+        drop(dial_caller);
+        dial_stopped(dial).await;
+
+        let mut operation = SyncOperation::new("periodic");
+        for (entries, recipient) in [(Vec::new(), None), (protected, Some(peer.clone()))] {
+            let caller = dispatch_send(
+                engine,
+                &mut dials,
+                &mut requests,
+                stalled.clone(),
+                entries,
+                recipient,
+            )
+            .await;
+            let transport = entered(&mut entered_transport).await;
+            let result = timeout(
+                LIFECYCLE_TIMEOUT,
+                engine.select_route(&healthy, &peer, false, &mut operation),
+            )
+            .await
+            .expect("saturated route waited for capacity");
+            assert!(
+                matches!(result, Err(Error::Sync(e)) if matches!(*e, SyncError::RequestOverloaded)),
+                "background route bypassed the send's dial permit"
+            );
+            drop(caller);
+            dial_stopped(transport).await;
+            assert_eq!(engine.dial_budget.available_permits(), 1);
+        }
+
+        // This address completes its handshake but stalls the entry transfer.
+        let caller = dispatch_send(
+            engine,
+            &mut dials,
+            &mut requests,
+            healthy[0].clone(),
+            Vec::new(),
+            None,
+        )
+        .await;
+        let transfer = entered(&mut entered_transport).await;
+        let route = timeout(
+            LIFECYCLE_TIMEOUT,
+            engine.select_route(&healthy, &peer, false, &mut operation),
+        )
+        .await
+        .expect("route did not complete while the entry transfer was in flight")?;
+        assert_eq!(route.address, healthy[0]);
+        drop(caller);
+        dial_stopped(transfer).await;
+        requests.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_joins_and_cancels_bounded_foreground_dials() -> Result<()> {
+        let (_instance, sync, peer, mut started) = start_stalled_engine().await?;
+        let mut active = Vec::new();
+        for _ in 0..128 {
+            let (race, caller) = stalled_dial(&sync).await;
+            active.push((race, caller, entered(&mut started).await));
+        }
+
+        assert!(
+            timeout(LIFECYCLE_TIMEOUT, sync.get_all_server_addresses())
+                .await
+                .expect("saturated dials blocked the engine")?
+                .is_empty()
+        );
+        let address = Address::new("lifecycle-test", "stalled");
+        let extra = timeout(LIFECYCLE_TIMEOUT, sync.connect_to_peer(&address))
+            .await
+            .expect("saturated engine did not answer the dial");
+        assert!(
+            matches!(&extra, Err(Error::Sync(e)) if matches!(**e, SyncError::RequestOverloaded)),
+            "expected dial overload, got {extra:?}"
+        );
+
+        let (race, caller, transport) = active.pop().unwrap();
+        drop(caller);
+        dial_stopped(transport).await;
+        drop(race);
+
+        // The first handshake takes the released slot and must free it on
+        // completion for the next one, with all other dials still stalled.
+        for _ in 0..2 {
+            assert_eq!(
+                timeout(LIFECYCLE_TIMEOUT, sync.connect_to_peer(&address))
+                    .await
+                    .expect("dial did not complete after capacity recovered")?,
+                peer
+            );
+        }
+        let (race, caller) = stalled_dial(&sync).await;
+        active.push((race, caller, entered(&mut started).await));
+
+        let (race, caller, transport) = active.pop().unwrap();
+        drop(race);
+        dial_stopped(transport).await;
+        assert!(
+            timeout(LIFECYCLE_TIMEOUT, caller)
+                .await
+                .expect("abandoned dial did not close its response")
+                .is_err()
+        );
+        let (race, caller) = stalled_dial(&sync).await;
+        active.push((race, caller, entered(&mut started).await));
+
+        timeout(LIFECYCLE_TIMEOUT, sync.clone().shutdown())
+            .await
+            .expect("shutdown did not join the engine")?;
+        for (_race, mut caller, mut transport) in active {
+            assert_eq!(
+                caller.try_recv().unwrap_err(),
+                oneshot::error::TryRecvError::Closed
+            );
+            assert_eq!(
+                transport.try_recv().unwrap_err(),
+                oneshot::error::TryRecvError::Closed
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_joins_and_cancels_bounded_reverse_sends() -> Result<()> {
+        let (_instance, sync, peer, mut started) = start_stalled_engine().await?;
+        let address = Address::new("lifecycle-test", "stalled");
+        let mut active = Vec::new();
+        for _ in 0..16 {
+            active.push((reverse_send(&sync).await, entered(&mut started).await));
+        }
+        let direct = timeout(LIFECYCLE_TIMEOUT, sync.send_entries([], &address))
+            .await
+            .expect("saturated engine did not answer the direct send");
+        assert!(
+            matches!(&direct, Err(Error::Sync(e)) if matches!(**e, SyncError::RequestOverloaded)),
+            "expected overload, got {direct:?}"
+        );
+        let tree = timeout(
+            LIFECYCLE_TIMEOUT,
+            sync.sync_tree_with_peer(&peer, &ID::from_bytes(b"overload test")),
+        )
+        .await
+        .expect("saturated engine did not answer the tree request");
+        assert!(
+            matches!(&tree, Err(Error::Sync(e)) if matches!(**e, SyncError::RequestOverloaded)),
+            "expected overload, got {tree:?}"
+        );
+        assert_eq!(
+            started.try_recv().unwrap_err(),
+            mpsc::error::TryRecvError::Empty
+        );
+
+        let (caller, transport) = active.pop().unwrap();
+        drop(caller);
+        assert!(
+            timeout(LIFECYCLE_TIMEOUT, transport)
+                .await
+                .expect("caller drop did not cancel transport I/O")
+                .is_err()
+        );
+        active.push((reverse_send(&sync).await, entered(&mut started).await));
+
+        timeout(LIFECYCLE_TIMEOUT, sync.clone().shutdown())
+            .await
+            .expect("Shutdown did not join the engine")?;
+        assert!(sync.background_tx.get().unwrap().sender.is_closed());
+        assert_eq!(
+            started.try_recv().unwrap_err(),
+            mpsc::error::TryRecvError::Disconnected
+        );
+        let closed = timeout(LIFECYCLE_TIMEOUT, sync.send_entries([], &address))
+            .await
+            .expect("closed engine did not answer");
+        assert!(
+            matches!(&closed, Err(Error::Sync(e)) if matches!(**e, SyncError::CommandSendError(_))),
+            "expected closed command channel, got {closed:?}"
+        );
+        for (mut caller, mut transport) in active {
+            assert_eq!(
+                caller.try_recv().unwrap_err(),
+                oneshot::error::TryRecvError::Closed
+            );
+            assert_eq!(
+                transport.try_recv().unwrap_err(),
+                oneshot::error::TryRecvError::Closed
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_last_command_sender_exits_engine_and_cancels_reverse_send() -> Result<()> {
+        let (_instance, sync, _, mut started) = start_stalled_engine().await?;
+        let mut caller = reverse_send(&sync).await;
+        let mut transport = entered(&mut started).await;
+        let join = sync
+            .background_tx
+            .get()
+            .unwrap()
+            .join
+            .lock()
+            .await
+            .take()
+            .unwrap();
+        drop(sync);
+
+        timeout(LIFECYCLE_TIMEOUT, join)
+            .await
+            .expect("closed command channel did not stop the engine")
+            .expect("engine panicked")?;
+        assert_eq!(
+            caller.try_recv().unwrap_err(),
+            oneshot::error::TryRecvError::Closed
+        );
+        assert_eq!(
+            transport.try_recv().unwrap_err(),
+            oneshot::error::TryRecvError::Closed
+        );
+        Ok(())
+    }
+
+    async fn enqueue_public_entry(instance: &Instance, sync: &Sync, peer: PublicKey) -> Result<()> {
+        let db = Database::create(instance, instance.signing_key()?.clone(), Doc::new()).await?;
+        let tx = db.new_transaction().await?;
+        tx.get_settings()?
+            .set_global_auth_key(AuthKey::active(None, Permission::Read))
+            .await?;
+        tx.commit().await?;
+        sync.queue.enqueue(
+            &PeerId::new(peer),
+            db.root_id().clone(),
+            db.root_id().clone(),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_queued_send_after_flush_waiter_drops() -> Result<()> {
+        let (instance, sync, peer, mut started) = start_stalled_engine().await?;
+        sync.accept_connections_on("stalled").await?;
+        let listener = sync.get_server_address_for("stalled").await?;
+        enqueue_public_entry(&instance, &sync, peer).await?;
+        let transport = {
+            let flush = sync.flush();
+            tokio::pin!(flush);
+            tokio::select! {
+                result = &mut flush => panic!("flush finished before stalling: {result:?}"),
+                transport = entered(&mut started) => transport,
+            }
+        }; // Drop the flush waiter, not the engine's queued send.
+        assert!(
+            sync.queue.is_empty(),
+            "flush must have taken the queue snapshot"
+        );
+        assert_shutdown_cancels(&sync, transport, &listener).await
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_periodic_queue_send() -> Result<()> {
+        let (instance, sync, peer, mut started) = start_stalled_engine().await?;
+        sync.accept_connections_on("stalled").await?;
+        let listener = sync.get_server_address_for("stalled").await?;
+        enqueue_public_entry(&instance, &sync, peer).await?;
+        let transport = timeout(Duration::from_secs(15), started.recv())
+            .await
+            .expect("queue timer did not reach the transport")
+            .unwrap();
+        assert_shutdown_cancels(&sync, transport, &listener).await
+    }
+
+    async fn assert_shutdown_cancels(
+        sync: &Sync,
+        mut transport: oneshot::Receiver<()>,
+        listener: &str,
+    ) -> Result<()> {
+        assert_eq!(
+            transport.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+        assert!(
+            TcpListener::bind(listener).is_err(),
+            "listener was not running"
+        );
+        timeout(LIFECYCLE_TIMEOUT, sync.clone().shutdown())
+            .await
+            .expect("shutdown did not interrupt inline network work before the send deadline")?;
+        assert_eq!(
+            transport.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        TcpListener::bind(listener).expect("shutdown did not release the listener");
+        assert!(sync.background_tx.get().unwrap().sender.is_closed());
+        Ok(())
+    }
 
     /// The rule the tree walk applies to a failed tree: end the peer's round, or
     /// carry on to the trees behind it.

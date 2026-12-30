@@ -7,12 +7,12 @@
 
 use super::helpers::*;
 use eidetica::{
-    Database,
+    Database, Error,
     auth::{Permission as AuthPermission, crypto::generate_keypair},
     crdt::Doc,
     store::DocStore,
     sync::{
-        Address, Sync,
+        Address, Sync, SyncError,
         handler::SyncHandler,
         protocol::{RequestContext, SyncResponse},
         transports::{http::HttpTransport, iroh::IrohTransport},
@@ -331,20 +331,9 @@ async fn test_iroh_address_detection() {
 
 /// **SECURITY TEST**: Verify that unauthenticated clients cannot read authenticated databases.
 ///
-/// This test verifies that the sync system properly rejects unauthenticated bootstrap requests
-/// when the database has authentication configured.
-///
-/// Expected behavior:
-/// - Server has database with auth configured (only server key authorized)
-/// - Client has NO authorized key
-/// - Client attempts sync WITHOUT providing authentication
-/// - Server should REJECT the request and NOT send any data
-///
-/// This test ensures that databases with authentication cannot be accessed without credentials.
+/// A signed, ordinary cold pull without any grant cannot fetch a private root.
 #[tokio::test]
-async fn test_unauthenticated_sync_should_fail() {
-    println!("\n🔒 SECURITY TEST: Unauthenticated client should not access authenticated database");
-
+async fn test_ungranted_cold_pull_is_refused() {
     // Setup server with authenticated database
     let server_instance = setup_instance_with_initialized().await;
     crate::helpers::create_account(&server_instance, "server_user", "")
@@ -423,49 +412,18 @@ async fn test_unauthenticated_sync_should_fail() {
     );
     println!("✅ Confirmed client has no authorized keys");
 
-    // CLIENT ATTEMPTS UNAUTHENTICATED SYNC
-    // This is the vulnerability: sync_with_peer() sends no auth credentials
+    // The ordinary API proves possession of the Instance key, not Read.
     let client_sync = client_instance.sync().unwrap();
     client_sync
         .register_transport("http", HttpTransport::builder())
         .await
         .unwrap();
-
-    println!("🔓 Attempting unauthenticated sync (NO credentials provided)...");
     let result = client_sync
         .sync_with_peer(&server_addr, Some(&tree_id))
         .await;
-
-    match result {
-        Ok(_) => {
-            // Sync should NOT succeed without authentication!
-            // Check if client actually received the data
-            let can_read_data = client_instance.has_database(&tree_id).await;
-
-            if can_read_data {
-                panic!(
-                    "❌ SECURITY VULNERABILITY: Unauthenticated client successfully synced authenticated database!"
-                );
-            } else {
-                // If sync succeeded but client has no data, that's acceptable
-                // (e.g., server might send metadata without actual entries)
-                println!("⚠️  Sync completed but client has no data (edge case)");
-            }
-        }
-        Err(e) => {
-            let err_str = e.to_string();
-
-            // Verify error is due to authentication requirement
-            assert!(
-                err_str.contains("Authentication required")
-                    || err_str.contains("Unauthorized")
-                    || err_str.contains("Access denied"),
-                "Expected authentication error, got: {e}"
-            );
-
-            println!("✅ Server correctly rejected unauthenticated sync: {e}");
-        }
-    }
-
-    println!("✅ Security test passed: Unauthenticated access properly blocked");
+    assert!(
+        matches!(&result, Err(Error::Sync(err)) if matches!(err.as_ref(), SyncError::SyncProtocolError(msg) if msg.contains("not authorized to read this database"))),
+        "expected a Read refusal, got {result:?}"
+    );
+    assert!(!client_instance.has_database(&tree_id).await);
 }

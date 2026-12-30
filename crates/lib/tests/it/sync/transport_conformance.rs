@@ -8,10 +8,11 @@ use std::time::Duration;
 use eidetica::{
     Database, Instance, Result,
     account::{AccountSession, types::SyncSettings},
-    auth::crypto::PublicKey,
-    crdt::Doc,
+    auth::{AuthKey, Permission, crypto::PublicKey},
+    crdt::{Codec, Doc},
     store::DocStore,
     sync::Sync,
+    testing::set_global_auth_key,
 };
 use tokio::time::sleep;
 
@@ -107,6 +108,7 @@ async fn setup_sync_hooks(
     let mut settings1 = Doc::new();
     settings1.set("name", "test_tree_1");
     let tree1 = user1.create_database(settings1, key_id1).await?;
+    set_global_auth_key(&tree1, AuthKey::active(None, Permission::Read)).await?;
     user1
         .track_database(tree1.root_id().clone(), key_id1, SyncSettings::on_commit())
         .await?;
@@ -115,6 +117,7 @@ async fn setup_sync_hooks(
     let mut settings2 = Doc::new();
     settings2.set("name", "test_tree_2");
     let tree2 = user2.create_database(settings2, key_id2).await?;
+    set_global_auth_key(&tree2, AuthKey::active(None, Permission::Read)).await?;
     user2
         .track_database(tree2.root_id().clone(), key_id2, SyncSettings::on_commit())
         .await?;
@@ -261,44 +264,13 @@ where
     sync1.flush().await?;
     sync2.flush().await?;
 
-    // Verify DB1 has entry from DB2
-    let db2_entry_in_db1 = db1.backend().get(&entry_from_db2).await;
-    println!("DB2 entry in DB1: {:?}", db2_entry_in_db1.is_ok());
-
-    // Verify DB2 has entry from DB1
-    let db1_entry_in_db2 = db2.backend().get(&entry_from_db1).await;
-    println!("DB1 entry in DB2: {:?}", db1_entry_in_db2.is_ok());
-
-    // At least one direction should have synced
-    assert!(
-        db2_entry_in_db1.is_ok() || db1_entry_in_db2.is_ok(),
-        "Bidirectional sync should have worked in at least one direction"
-    );
-
-    // If both worked, verify data integrity
-    if let Ok(synced_entry) = db2_entry_in_db1
-        && let Some(data) = synced_entry
-            .data("data")
-            .ok()
-            .and_then(|d| std::str::from_utf8(d).ok())
-    {
-        assert!(
-            data.contains("db2"),
-            "Synced entry should contain 'db2' origin data"
-        );
-    }
-
-    if let Ok(synced_entry) = db1_entry_in_db2
-        && let Some(data) = synced_entry
-            .data("data")
-            .ok()
-            .and_then(|d| std::str::from_utf8(d).ok())
-    {
-        assert!(
-            data.contains("db1"),
-            "Synced entry should contain 'db1' origin data"
-        );
-    }
+    // Both trees are publicly readable, so both pushes must arrive and decode.
+    let db2_entry_in_db1 = db1.backend().get(&entry_from_db2).await?;
+    let db1_entry_in_db2 = db2.backend().get(&entry_from_db1).await?;
+    let db2_data = Doc::decode(db2_entry_in_db1.data("data")?)?;
+    let db1_data = Doc::decode(db1_entry_in_db2.data("data")?)?;
+    assert_eq!(db2_data.get_as::<&str>("origin"), Some("db2"));
+    assert_eq!(db1_data.get_as::<&str>("origin"), Some("db1"));
 
     println!(
         "✅ Successfully verified bidirectional sync via {} transport",

@@ -64,6 +64,22 @@ pub enum SyncError {
         actual: String,
     },
 
+    /// A complete transport response could not be decoded as a sync message.
+    #[error("Malformed sync response: {0}")]
+    MalformedResponse(#[source] serde_json::Error),
+
+    /// The HTTP peer returned a non-success status not eligible for automatic retry.
+    #[error("HTTP sync request rejected with status {status}")]
+    HttpResponseRejected { status: u16 },
+
+    /// The HTTP sync response body exceeded the configured byte limit.
+    #[error("HTTP sync response exceeds the {limit}-byte limit")]
+    HttpResponseTooLarge { limit: usize },
+
+    /// The Iroh sync response exceeded the transport's byte limit.
+    #[error("Iroh sync response exceeds the {limit}-byte limit")]
+    IrohResponseTooLarge { limit: usize },
+
     /// Acquisition retained data and verification progress, but did not settle
     /// every scope. Original errors distinguish refusals/unavailability from
     /// operational failures; reports retain pending and proven-invalid counts.
@@ -82,6 +98,18 @@ pub enum SyncError {
     /// Command channel send error.
     #[error("Failed to send command to background sync: {0}")]
     CommandSendError(String),
+
+    /// The local engine has stopped accepting queued writes.
+    #[error("Sync engine is closed")]
+    EngineClosed,
+
+    /// The local sync engine is at its concurrent dial or request limit.
+    ///
+    /// The rejected request did not reach the transport and will not be
+    /// replayed by the engine. Retry with backoff. A larger sync operation
+    /// may already have stored a pull before its reverse send was rejected.
+    #[error("Too many in-flight sync requests; retry with backoff")]
+    RequestOverloaded,
 
     /// Transport initialization error.
     #[error("Failed to initialize transport: {0}")]
@@ -120,6 +148,10 @@ pub enum SyncError {
     /// Transport type not supported by this transport implementation.
     #[error("Transport type '{transport_type}' not supported")]
     UnsupportedTransport { transport_type: String },
+
+    /// The transport cannot establish a channel that proves the recipient key.
+    #[error("Transport '{transport_type}' does not support recipient proof")]
+    RecipientProofUnsupported { transport_type: String },
 
     /// Invalid address format.
     #[error("Invalid address: {0}")]
@@ -298,9 +330,12 @@ impl SyncError {
         self.timeout_phase().is_some()
     }
 
-    /// Check if this is a protocol error (unexpected response).
+    /// Check if this is an unexpected or malformed response.
     pub fn is_protocol_error(&self) -> bool {
-        matches!(self, SyncError::UnexpectedResponse { .. })
+        matches!(
+            self,
+            SyncError::UnexpectedResponse { .. } | SyncError::MalformedResponse(_)
+        )
     }
 
     /// Check if this is a not found error.

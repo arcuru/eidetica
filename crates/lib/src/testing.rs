@@ -774,7 +774,7 @@ struct SimState {
 
 /// A `SendEntries` push captured in manual-delivery mode, awaiting an explicit
 /// [`SimNetwork::deliver_one`] / [`deliver`](SimNetwork::deliver) / etc. The
-/// sender already received an optimistic `Ack`, so this models a message
+/// sender already received an optimistic receipt, so this models a message
 /// in-flight on the wire: the network decides when, in what order, and how many
 /// times the receiver actually sees it.
 struct InFlight {
@@ -827,7 +827,7 @@ impl SimNetwork {
 
     /// If manual-delivery is on, capture `request` as an in-flight message from
     /// `from` to `to` and return `true` (the caller answers the sender with an
-    /// optimistic `Ack`). Otherwise return `false` and let the caller deliver
+    /// optimistic receipt). Otherwise return `false` and let the caller deliver
     /// inline. Called only for `SendEntries`.
     fn capture(&self, from: &str, to: &Address, request: &SyncRequest) -> bool {
         let mut s = self.lock();
@@ -920,7 +920,7 @@ impl SimNetwork {
 
     /// Deliver one captured message to its receiver: look up the receiver's
     /// handler and run the request through it, exactly as an inline send would.
-    /// The response is discarded — the sender already got its optimistic `Ack`.
+    /// The response is discarded — the sender already got its optimistic receipt.
     /// Returns `false` if the receiver is no longer serving (the message is
     /// effectively lost).
     async fn deliver_inflight(&self, msg: InFlight) -> bool {
@@ -1112,13 +1112,12 @@ impl SyncTransport for SimTransport {
             .into());
         }
         // In manual-delivery mode, capture entry pushes as in-flight messages
-        // and report success to the sender (an optimistic Ack — see
-        // `SimNetwork::set_manual_delivery`). Request/response traffic falls
-        // through to inline delivery so its result reaches the caller.
-        if matches!(request, SyncRequest::SendEntries(_))
+        // and give the sender an optimistic receipt. Request/response traffic
+        // falls through to inline delivery so its result reaches the caller.
+        if let SyncRequest::SendEntries(entries) = request
             && self.network.capture(&self.address, address, request)
         {
-            return Ok(SyncResponse::Ack);
+            return Ok(SyncResponse::entries_ingested(entries.len()));
         }
 
         let handler = self.network.handler_for(&address.address).ok_or_else(|| {
@@ -1323,7 +1322,7 @@ mod tests {
     }
 
     /// Manual delivery captures a flushed push instead of delivering it: after
-    /// `flush` the sender believes it sent (optimistic Ack), but the receiver
+    /// `flush` the sender believes it sent (optimistic receipt), but the receiver
     /// sees nothing until the test releases the message. `deliver_all` then
     /// drains the wire and the peers converge.
     #[tokio::test]
