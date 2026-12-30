@@ -22,6 +22,14 @@ pub enum BackendError {
     #[error("Local account storage is not supported by this backend")]
     LocalAccountStorageUnsupported,
 
+    /// The backend does not report retained Entry payload sizes.
+    #[error("Entry storage inventory is not supported by this backend")]
+    EntryStorageInventoryUnsupported,
+
+    /// Entry payload byte counts cannot be represented as a `u64`.
+    #[error("Entry payload byte count exceeds the supported range")]
+    EntryStorageSizeOverflow,
+
     /// Another Eidetica backend already owns this storage namespace.
     #[error(
         "Eidetica storage `{namespace}` is already owned; connect through the owning Eidetica service instead"

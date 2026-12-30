@@ -1,8 +1,8 @@
 //! Delegated-database dependency acquisition and lifecycle tests.
 
 use eidetica::{
-    Database, Instance,
-    account::SyncSettings,
+    Database, Instance, NewAccount,
+    account::{StorageReasonKind, StorageRetainer, SyncSettings},
     auth::{
         AuthKey, DelegatedTreeRef, DelegationStep, KeyHint, Permission, PermissionBounds, SigKey,
         TreeReference, crypto::PrivateKey,
@@ -173,6 +173,99 @@ async fn sync_acquires_and_records_delegated_dependency() {
         "verified",
         "the blocked parent must be retried after its dependency arrives"
     );
+
+    let admin = client.login_account("admin", "").await.unwrap();
+    let admin = admin.admin().await.unwrap();
+    admin
+        .create_account(NewAccount::passwordless("steve"))
+        .await
+        .unwrap();
+    let mut steve = client.login_account("steve", "").await.unwrap();
+    let steve_id = steve.account().id().clone();
+    let steve_key = steve.get_default_key().unwrap();
+    steve
+        .track_database(&fixture.parent_id, &steve_key, SyncSettings::disabled())
+        .await
+        .unwrap();
+    assert!(
+        steve
+            .tracked_database(&fixture.dependency_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(steve.admin().await.is_err());
+
+    // A discoverable reference, even to a database that allows Steve to write,
+    // is not a local tracked database.
+    let orphan = Database::create(
+        &client,
+        steve.get_signing_key(&steve_key).unwrap(),
+        Doc::new(),
+    )
+    .await
+    .unwrap();
+    steve
+        .set_reference("storage", "orphan", orphan.root_id())
+        .await
+        .unwrap();
+
+    let bytes = client
+        .backend()
+        .get_tree(&fixture.dependency_id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|entry| u64::try_from(entry.canonical_bytes().unwrap().len()).unwrap())
+        .sum::<u64>();
+    let report = admin.storage_report().await.unwrap();
+    let row = &report.databases[&fixture.dependency_id];
+    assert_eq!(row.entry_bytes, bytes);
+    assert_eq!(row.reasons.len(), 1);
+    let reason = row.reasons.first().unwrap();
+    assert_eq!(reason.retainer, StorageRetainer::Account(steve_id.clone()));
+    assert_eq!(reason.origin_database, fixture.parent_id);
+    assert_eq!(reason.via_parent.as_ref(), Some(&fixture.parent_id));
+    assert_eq!(reason.kind, StorageReasonKind::TrackedDatabase);
+    assert_eq!(
+        report.account_names[&steve_id],
+        ["steve".to_string()].into()
+    );
+    assert!(report.databases[orphan.root_id()].reasons.is_empty());
+    assert_eq!(
+        report.exclusive_account_bytes[&steve_id],
+        bytes
+            + report.databases[&fixture.parent_id].entry_bytes
+            + report.databases[&steve_id].entry_bytes
+    );
+
+    admin
+        .create_account(NewAccount::passwordless("alex"))
+        .await
+        .unwrap();
+    let mut alex = client.login_account("alex", "").await.unwrap();
+    let alex_key = alex.get_default_key().unwrap();
+    alex.track_database(&fixture.parent_id, &alex_key, SyncSettings::disabled())
+        .await
+        .unwrap();
+    let shared = admin.storage_report().await.unwrap();
+    assert_eq!(shared.databases[&fixture.dependency_id].reasons.len(), 2);
+    assert_eq!(
+        shared.exclusive_account_bytes[&steve_id],
+        shared.databases[&steve_id].entry_bytes
+    );
+    assert_eq!(
+        shared.shared_entry_bytes,
+        bytes + shared.databases[&fixture.parent_id].entry_bytes
+    );
+    alex.untrack_database(&fixture.parent_id).await.unwrap();
+    let exclusive = admin.storage_report().await.unwrap();
+    assert_eq!(&exclusive.databases[&fixture.dependency_id], row);
+    assert_eq!(
+        exclusive.exclusive_account_bytes[&steve_id],
+        report.exclusive_account_bytes[&steve_id]
+    );
+    assert_eq!(exclusive.shared_entry_bytes, 0);
 }
 
 #[tokio::test]

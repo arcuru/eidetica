@@ -13,6 +13,54 @@ Key responsibilities of a Database:
 - Calculating tips (latest entries) for databases and stores
 - Managing the graph-like structure of entry history
 
+## Reporting local storage by Account
+
+On an embedded Instance, an instance admin can call `storage_report()` to see
+how many Entry payload bytes are held for each database and why. The report
+counts each stored DAG-CBOR Entry once, including roots, partial histories,
+and all verification statuses. It does not count Store projections, native
+records, indexes, WAL files, or other backend overhead; it does not measure disk
+usage. It is not available over a daemon connection.
+
+Suppose Steve tracks database `Y`, and this peer recorded that it fetched
+database `X` as a delegated dependency for `Y`. Steve does not need to track
+`X` separately. If this is the only known retainer for `X`, its bytes count
+once toward Steve's exclusive total. You can inspect the reason and the exact
+contribution from `X` using the Account root ID and the two database IDs:
+
+```rust,no_run
+use eidetica::{AccountSession, ID, Result, account::StorageRetainer};
+
+async fn show_dependency_bytes(admin: &AccountSession, steve: &ID, x: &ID, y: &ID) -> Result<()> {
+    let report = admin.admin().await?.storage_report().await?;
+    if let Some(row) = report.databases.get(x) {
+        let steve = StorageRetainer::Account(steve.clone());
+        if row.reasons.iter().all(|reason| reason.retainer == steve)
+            && row.reasons.iter().any(|reason| {
+                &reason.origin_database == y && reason.via_parent.as_ref() == Some(y)
+            })
+        {
+            println!("Steve's exclusive bytes for X through Y: {}", row.entry_bytes);
+        }
+    }
+    Ok(())
+}
+```
+
+Registered Account roots, explicit local database and Identity tracking (even
+with sync disabled), and recorded system roots supply direct reasons. Multiple
+local login names, including disabled ones, can label the same Account. An
+Account reference, an Auth grant, or a sync preference alone is not a direct
+reason. The report follows recorded parent-to-dependency edges through the
+persisted sync graph without starting sync; it does not recalculate live Auth.
+If another Account or an instance reason also retains `X`, its bytes go into
+the shared total instead. System-only and unattributed bytes form the remaining
+bucket. Untracking changes reasons, not the stored history.
+
+The report is best-effort: concurrent writes can change storage or reasons
+between reads. A recorded graph that cannot be read or decoded returns an
+error, not an empty graph. Do not use this report to decide what can be deleted.
+
 ## Selecting a Backend via URL
 
 The recommended way to open an Instance is by URL — `Instance::connect(url)` and `Instance::connect_or_create(url, NewAccount::…)` dispatch to the right backend based on the URL scheme:

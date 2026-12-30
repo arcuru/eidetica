@@ -63,7 +63,10 @@ mod sharing;
 pub mod system_databases;
 pub mod types;
 
-pub use admin::InstanceAdmin;
+pub use admin::{
+    DatabaseStorage, InstanceAdmin, InstanceStorageReport, StorageReason, StorageReasonKind,
+    StorageRetainer,
+};
 pub use errors::AccountError;
 pub use key_manager::AccountKeyManager;
 pub use root::Account;

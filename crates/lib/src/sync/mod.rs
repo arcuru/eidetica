@@ -147,6 +147,7 @@ pub use bootstrap_request_manager::{BootstrapRequest, RequestStatus};
 #[cfg(any(test, feature = "testing"))]
 pub use dial_testing::{DialAttempt, dial_attempts, reset_dial_attempts};
 pub use error::{SyncError, TimeoutPhase};
+pub(crate) use peer_manager::recorded_dependency_graph;
 use peer_state::PeerStates;
 pub use peer_types::{Address, ConnectionState, PeerId, PeerInfo, PeerStatus};
 use queue::SyncQueue;

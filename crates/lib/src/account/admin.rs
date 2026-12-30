@@ -19,6 +19,12 @@
 //! registration/listing use instance-admin-gated RPC on connected instances;
 //! passwords and plaintext signing keys remain client-side.
 
+mod storage;
+
+pub use storage::{
+    DatabaseStorage, InstanceStorageReport, StorageReason, StorageReasonKind, StorageRetainer,
+};
+
 use super::{
     Account, AccountError, AccountSigner, Identity, local_logins, session::AccountSession,
     system_databases,
