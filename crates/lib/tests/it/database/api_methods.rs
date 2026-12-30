@@ -229,12 +229,22 @@ async fn test_tree_validation_get_entries() {
         .expect("Failed to get tree1 entries");
     assert_eq!(entries.len(), 2);
 
-    // Verify get_entries fails when trying to get entries from different trees
-    let mixed_entries = vec![tree1_entries[0].clone(), entry2_id];
-    let result = tree1.get_entries(&mixed_entries).await;
-    assert!(result.is_err());
+    // Both trees are readable, but a mixed batch stops at its first error.
+    assert!(tree2.get_entry(&entry2_id).await.is_ok());
+    let missing = ID::from_bytes("non_existent_entry");
+    let result = tree1
+        .get_entries([&tree1_entries[0], &entry2_id, &missing])
+        .await;
     let error_msg = result.unwrap_err().to_string();
     assert!(error_msg.contains("does not belong to database"));
+    let error = tree1
+        .get_entries([&tree1_entries[0], &missing, &entry2_id])
+        .await
+        .unwrap_err();
+    assert!(
+        error.is_not_found(),
+        "expected missing entry error: {error:?}"
+    );
 }
 
 /// Test authentication helpers with signed entries
