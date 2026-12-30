@@ -7,10 +7,12 @@
 use std::collections::{HashSet, VecDeque};
 
 use super::{
-    InMemoryInner,
-    storage::{entry_in_tree, require_store_entry},
+    InMemoryInner, StoreTipMemo,
+    storage::{entry_in_tree, require_store_entry, verified_entry_in_tree},
 };
-use crate::{Result, backend::database::sorting, backend::errors::BackendError, entry::ID};
+use crate::{
+    Result, Snapshot, backend::database::sorting, backend::errors::BackendError, entry::ID,
+};
 
 /// Never give an unresolved Store parent a synthetic height.
 fn ids_with_subtree_heights(
@@ -441,6 +443,14 @@ pub(crate) fn store_snapshot_at(
     }
 
     let requested: HashSet<_> = main_entries.iter().collect();
+    // The retained index and the closure check share the same lock. A raw
+    // result is never used to seed a historical memo.
+    let proven_cut = (StoreTipMemo::eligible(subtree, main_entries)
+        && main_entries.iter().all(|tip| {
+            verified_entry_in_tree(inner, tree, tip).is_some()
+                && inner.verified_index_parents.contains_key(tip)
+        }))
+    .then(|| Snapshot::from(main_entries));
     // Only the complete Verified cut represents exactly the entries indexed
     // here. A partial or historical cut still needs its own traversal.
     if let Some(state) = inner.verified.get(tree)
@@ -451,10 +461,14 @@ pub(crate) fn store_snapshot_at(
         if subtree.is_empty() {
             return Ok(main_entries.to_vec());
         }
-        return Ok(stores
+        let tips: Vec<_> = stores
             .get(subtree)
             .map(|tips| tips.iter().cloned().collect())
-            .unwrap_or_default());
+            .unwrap_or_default();
+        if let Some(main) = proven_cut {
+            inner.store_tip_memo.remember(tree, subtree, main, &tips);
+        }
+        return Ok(tips);
     }
 
     let current_tree_tips = snapshot(inner, tree)?;
@@ -471,32 +485,31 @@ pub(crate) fn store_snapshot_at(
         return sorting::tree_tips_from_entries(&entries);
     }
 
-    // This raw tip cache is not an ancestry proof. Auth validation separately
-    // checks complete main/delegated history before promoting signed entries;
-    // low-level status injection or old labels without a reset are not covered.
-    // Fast path: if main_entries represents current tree tips, use cached subtree tips
     if is_current_cut {
-        // Check cache first - O(1) lookup
-        if let Some(cache) = inner.tips.get(tree)
-            && let Some(subtree_tips) = cache.subtree_tips.get(subtree)
-        {
-            return Ok(subtree_tips.iter().cloned().collect());
-        }
-
-        // Cache miss - compute tips and cache them
-        let computed_tips = compute_store_tips_from_all_entries(&*inner, tree, subtree)?;
-
-        // Cache the result
-        let tips_set: HashSet<ID> = computed_tips.iter().cloned().collect();
-        let cache = inner.tips.entry(tree.clone()).or_default();
-        cache.subtree_tips.insert(subtree.to_string(), tips_set);
-
-        return Ok(computed_tips);
+        return store_snapshot(inner, tree, subtree);
+    }
+    if let Some(main) = &proven_cut
+        && let Some(tips) = inner.store_tip_memo.get(tree, subtree, main)
+    {
+        return Ok(tips.clone().into_tips());
     }
 
+    let tips = historical_store_snapshot(inner, tree, subtree, main_entries)?;
+    if let Some(main) = proven_cut {
+        inner.store_tip_memo.remember(tree, subtree, main, &tips);
+    }
+    Ok(tips)
+}
+
+fn historical_store_snapshot(
+    inner: &InMemoryInner,
+    tree: &ID,
+    subtree: &str,
+    main_entries: &[ID],
+) -> Result<Vec<ID>> {
     // For custom tips: Get all tree entries reachable from the main entries,
     // then filter to those that are in the specified subtree
-    let all_tree_entries = super::storage::get_tree_from_tips(&*inner, tree, main_entries)?;
+    let all_tree_entries = super::storage::get_tree_from_tips(inner, tree, main_entries)?;
     let subtree_entries: Vec<_> = all_tree_entries
         .into_iter()
         .filter(|entry| entry.in_subtree(subtree))
