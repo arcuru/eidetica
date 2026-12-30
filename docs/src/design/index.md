@@ -21,4 +21,5 @@ These chapters explain implementation choices and tradeoffs. For runnable exampl
 
 ### Proposed
 
+- [Doc v1: record-backed documents](doc_v1.md) — map replacement, collaborative lists and snapshot reads
 - [A Frozen Origin for a Named Store](store_inheritance.md) — application overlays and the verification requirements for native inheritance
