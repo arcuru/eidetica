@@ -1156,7 +1156,117 @@ impl SyncTransport for SimTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{crdt::Doc, store::DocStore};
+    use crate::{crdt::Doc, store::DocStore, sync::DatabaseTicket};
+
+    async fn listener_peer() -> Result<(Instance, AccountSession)> {
+        let (instance, owner) =
+            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
+                .await?;
+        instance.enable_sync().await?;
+        Ok((instance, owner))
+    }
+
+    async fn register_sim(net: &SimNetwork, sync: &Sync, name: &str) -> Result<String> {
+        let address = net.alloc_address();
+        sync.register_transport(
+            name,
+            SimTransportBuilder {
+                address: address.clone(),
+                network: net.clone(),
+            },
+        )
+        .await?;
+        Ok(address)
+    }
+
+    #[tokio::test]
+    async fn named_listener_ticket_round_trips_and_dials_both_addresses() -> Result<()> {
+        let net = SimNetwork::new();
+        let (source, mut owner) = listener_peer().await?;
+        let (receiver, _) = listener_peer().await?;
+        let source_sync = source.sync().unwrap();
+        let receiver_sync = receiver.sync().unwrap();
+        let key = owner.add_private_key(Some("sharing")).await?;
+        let db = owner.create_database(Doc::new(), &key).await?;
+        db.share().await?;
+
+        let canonical = register_sim(&net, &source_sync, "sim").await?;
+        let local = register_sim(&net, &source_sync, "sim-local").await?;
+        let other = register_sim(&net, &source_sync, "sim-other").await?;
+        register_sim(&net, &receiver_sync, "receiver-route").await?;
+
+        assert!(db.ticket().await?.addresses().is_empty());
+        source_sync.accept_connections_on("sim").await?;
+        assert_eq!(
+            db.ticket().await?.addresses(),
+            [Address::new("sim", canonical)]
+        );
+        source_sync.stop_server().await?;
+        source_sync.accept_connections_on("sim-local").await?;
+        source_sync.accept_connections_on("sim-other").await?;
+
+        assert_eq!(
+            source_sync.get_server_address_for("sim-local").await?,
+            local
+        );
+        assert_eq!(
+            source_sync.get_server_address_for("sim-other").await?,
+            other
+        );
+        let mut named = source_sync.get_all_server_addresses().await?;
+        named.sort();
+        assert_eq!(
+            named,
+            [
+                ("sim-local".into(), local.clone()),
+                ("sim-other".into(), other.clone())
+            ]
+        );
+
+        let ticket = db.ticket().await?;
+        let parsed: DatabaseTicket = ticket.to_string().parse()?;
+        assert_eq!(parsed, ticket);
+        assert_eq!(parsed.database_id(), db.root_id());
+        assert_eq!(parsed.addresses().len(), 2);
+        let mut dials = Vec::new();
+        for address in parsed.addresses() {
+            dials.push(receiver_sync.connect_to_peer(address).await);
+        }
+        for dial in dials {
+            assert_eq!(dial?, source.id());
+        }
+        assert!(parsed.addresses().contains(&Address::new("sim", local)));
+        assert!(parsed.addresses().contains(&Address::new("sim", other)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn named_listener_handshake_advertises_both_addresses_by_type() -> Result<()> {
+        let net = SimNetwork::new();
+        let (source, _) = listener_peer().await?;
+        let (receiver, _) = listener_peer().await?;
+        let source_sync = source.sync().unwrap();
+        let receiver_sync = receiver.sync().unwrap();
+        let local = register_sim(&net, &source_sync, "sim-local").await?;
+        let other = register_sim(&net, &source_sync, "sim-other").await?;
+        let remote = register_sim(&net, &receiver_sync, "receiver-route").await?;
+        source_sync.accept_connections().await?;
+        receiver_sync.accept_connections().await?;
+
+        assert_eq!(
+            source_sync
+                .connect_to_peer(&Address::new("sim", remote))
+                .await?,
+            receiver.id()
+        );
+        // The simulated remote address can account for only one listener.
+        // Both canonical addresses and no aliases must reach the receiver.
+        let advertised = receiver_sync.get_peer_addresses(&source.id(), None).await?;
+        assert_eq!(advertised.len(), 2, "{advertised:?}");
+        assert!(advertised.contains(&Address::new("sim", local)));
+        assert!(advertised.contains(&Address::new("sim", other)));
+        Ok(())
+    }
 
     async fn write(db: &Database, key: &str, value: &str) -> Result<()> {
         let tx = db.new_transaction().await?;

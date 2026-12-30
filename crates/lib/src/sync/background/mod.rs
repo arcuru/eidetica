@@ -106,6 +106,35 @@ pub enum SyncCommand {
     },
 }
 
+/// Commands used by the Sync frontend, including private queries of engine state.
+// Keep existing commands inline: the wrapper fits in the same channel slot size.
+#[allow(clippy::large_enum_variant)]
+pub(super) enum EngineCommand {
+    Sync(SyncCommand),
+    AdvertisedAddresses(oneshot::Sender<Vec<Address>>),
+}
+
+impl From<SyncCommand> for EngineCommand {
+    fn from(command: SyncCommand) -> Self {
+        Self::Sync(command)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct EngineSender(pub(super) mpsc::Sender<EngineCommand>);
+
+impl EngineSender {
+    pub(super) async fn send(
+        &self,
+        command: impl Into<EngineCommand>,
+    ) -> std::result::Result<(), mpsc::error::SendError<()>> {
+        self.0
+            .send(command.into())
+            .await
+            .map_err(|_| mpsc::error::SendError(()))
+    }
+}
+
 // Manual Debug impl required because:
 // - `Box<dyn SyncTransport>` doesn't implement Debug (trait object)
 // - `oneshot::Sender` doesn't implement Debug (channel internals)
@@ -182,9 +211,6 @@ pub struct BackgroundSync {
 
     // Retry queue for failed sends
     retry_queue: Vec<RetryEntry>,
-
-    // Communication
-    command_rx: mpsc::Receiver<SyncCommand>,
 }
 
 /// How many peers may be synced at once, and so how many outbound connections a
@@ -203,6 +229,30 @@ impl BackgroundSync {
         queue: Arc<SyncQueue>,
         peer_state: Arc<PeerStates>,
     ) -> mpsc::Sender<SyncCommand> {
+        Self::start_with_commands(instance, sync_tree_id, queue, peer_state)
+    }
+
+    pub(super) fn start_internal(
+        instance: Instance,
+        sync_tree_id: ID,
+        queue: Arc<SyncQueue>,
+        peer_state: Arc<PeerStates>,
+    ) -> EngineSender {
+        EngineSender(Self::start_with_commands(
+            instance,
+            sync_tree_id,
+            queue,
+            peer_state,
+        ))
+    }
+
+    // Run both frontends on the same loop without expanding the public SyncCommand API.
+    fn start_with_commands<C: Into<EngineCommand> + Send + 'static>(
+        instance: Instance,
+        sync_tree_id: ID,
+        queue: Arc<SyncQueue>,
+        peer_state: Arc<PeerStates>,
+    ) -> mpsc::Sender<C> {
         let (tx, rx) = mpsc::channel(100);
 
         let background = Self {
@@ -212,12 +262,11 @@ impl BackgroundSync {
             queue,
             peer_state,
             retry_queue: Vec::new(),
-            command_rx: rx,
         };
 
         // Spawn background sync as a regular tokio task
         // (Transaction is now Send since it uses Arc<Mutex>)
-        tokio::spawn(background.run());
+        tokio::spawn(background.run(rx));
         tx
     }
 
@@ -243,15 +292,7 @@ impl BackgroundSync {
             transport,
             instance: self.instance.clone(),
             sync_tree_id: self.sync_tree_id.clone(),
-            listen_addresses: self
-                .transport_manager
-                .get_all_server_addresses()
-                .into_iter()
-                .map(|(transport_type, addr)| Address {
-                    transport_type,
-                    address: addr,
-                })
-                .collect(),
+            listen_addresses: self.transport_manager.advertised_addresses(),
         })
     }
 
@@ -312,7 +353,7 @@ impl BackgroundSync {
     }
 
     /// Main event loop that handles all sync operations
-    async fn run(mut self) {
+    async fn run<C: Into<EngineCommand>>(mut self, mut command_rx: mpsc::Receiver<C>) {
         async move {
             info!("Starting background sync engine");
 
@@ -337,10 +378,16 @@ impl BackgroundSync {
             loop {
                 tokio::select! {
                     // Handle commands from frontend
-                    Some(cmd) = self.command_rx.recv() => {
-                        if let Err(e) = self.handle_command(cmd).await {
-                            // Log errors but continue running - background sync should be resilient
-                            tracing::error!("Background sync command error: {e}");
+                    Some(cmd) = command_rx.recv() => {
+                        match cmd.into() {
+                            EngineCommand::Sync(command) => {
+                                if let Err(e) = self.handle_command(command).await {
+                                    tracing::error!("Background sync command error: {e}");
+                                }
+                            }
+                            EngineCommand::AdvertisedAddresses(response) => {
+                                let _ = response.send(self.transport_manager.advertised_addresses());
+                            }
                         }
                     }
 

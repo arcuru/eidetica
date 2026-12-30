@@ -275,6 +275,18 @@ impl TransportManager {
             .collect()
     }
 
+    /// Get dial hints for running servers, using routing types rather than local names.
+    pub(super) fn advertised_addresses(&self) -> Vec<Address> {
+        self.transports
+            .values()
+            .filter(|t| t.is_server_running())
+            .filter_map(|t| {
+                let address = t.get_server_address().ok()?;
+                Some(Address::new(t.transport_type(), address))
+            })
+            .collect()
+    }
+
     /// Check if any server is running.
     pub fn is_any_server_running(&self) -> bool {
         self.transports.values().any(|t| t.is_server_running())

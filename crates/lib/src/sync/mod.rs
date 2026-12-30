@@ -91,7 +91,6 @@ use std::{
     collections::HashMap,
     sync::{Arc, OnceLock},
 };
-use tokio::sync::mpsc;
 
 use crate::{
     Database, Instance, Result, Snapshot, WeakInstance,
@@ -142,7 +141,7 @@ mod transport_manager;
 mod verified_tests;
 
 // Re-exports
-use background::SyncCommand;
+use background::EngineSender;
 pub use bootstrap_request_manager::{BootstrapRequest, RequestStatus};
 #[cfg(any(test, feature = "testing"))]
 pub use dial_testing::{DialAttempt, dial_attempts, reset_dial_attempts};
@@ -289,7 +288,7 @@ pub struct SyncStatus {
 pub struct Sync {
     /// Communication channel to the background sync engine.
     /// Initialized when the first transport is enabled via `enable_*_transport()` or `add_transport()`.
-    background_tx: OnceLock<mpsc::Sender<SyncCommand>>,
+    background_tx: OnceLock<EngineSender>,
     /// The instance for read operations and tree management
     instance: WeakInstance,
     /// The tree containing synchronization settings

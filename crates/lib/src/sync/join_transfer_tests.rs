@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 
 use super::{
     Sync,
-    background::SyncCommand,
+    background::{EngineCommand, EngineSender, SyncCommand},
     error::SyncError,
     protocol::{BootstrapResponse, IncrementalResponse, SyncResponse, SyncTreeRequest},
 };
@@ -319,17 +319,17 @@ async fn exchange_with_access(
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::channel(1);
     let mut sync = sync.clone();
-    sync.background_tx = std::sync::OnceLock::from(tx);
+    sync.background_tx = std::sync::OnceLock::from(EngineSender(tx));
     let task = tokio::spawn(async move {
-        let SyncCommand::SendRequest {
+        let EngineCommand::Sync(SyncCommand::SendRequest {
             response: reply, ..
-        } = rx.recv().await.unwrap()
+        }) = rx.recv().await.unwrap()
         else {
             panic!("expected tree request")
         };
         reply.send(Ok(response)).unwrap();
         while let Some(command) = rx.recv().await {
-            if let SyncCommand::SendRequest { response, .. } = command {
+            if let EngineCommand::Sync(SyncCommand::SendRequest { response, .. }) = command {
                 response
                     .send(Err(std::io::Error::other("unexpected send-back").into()))
                     .unwrap();
