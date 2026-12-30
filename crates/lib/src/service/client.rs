@@ -1270,6 +1270,26 @@ impl RemoteConnection {
         }
     }
 
+    pub(crate) async fn verify_entry_writer(
+        &self,
+        root_id: ID,
+        identity: SigKey,
+        id: ID,
+        signer: PublicKey,
+    ) -> crate::Result<bool> {
+        let resp = self
+            .db_request(
+                root_id,
+                identity,
+                DatabaseOp::VerifyEntryWriter { id, signer },
+            )
+            .await?;
+        match resp {
+            ServiceResponse::EntryWriterValid(valid) => Ok(valid),
+            other => Err(unexpected_response("EntryWriterValid", &other)),
+        }
+    }
+
     /// Subtree tips reachable from given main-tree entries.
     pub async fn store_snapshot_at(
         &self,

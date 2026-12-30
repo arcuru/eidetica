@@ -11,7 +11,7 @@ use super::{floors::DerivedFloors, resolver::KeyResolver};
 use crate::{
     Entry, Error, Instance, Result,
     auth::{
-        crypto::verify_entry_signature,
+        crypto::{PublicKey, verify_entry_signature},
         settings::AuthSettings,
         types::{Operation, ResolvedAuth, SigKey},
     },
@@ -63,6 +63,19 @@ impl AuthValidator {
         auth_settings: &AuthSettings,
         instance: Option<&Instance>,
     ) -> Result<bool> {
+        self.validate_entry_with_signer(entry, auth_settings, instance, None)
+            .await
+    }
+
+    /// Restrict historical validation to the expected concrete signer, even
+    /// when the signed name hint resolves to several active candidates.
+    pub(crate) async fn validate_entry_with_signer(
+        &mut self,
+        entry: &Entry,
+        auth_settings: &AuthSettings,
+        instance: Option<&Instance>,
+        signer: Option<&PublicKey>,
+    ) -> Result<bool> {
         // Malformed entries fail validation
         if entry.auth().malformed_reason().is_some() {
             debug!("Malformed entry detected");
@@ -81,9 +94,8 @@ impl AuthValidator {
                 debug!("Unsigned entry in authenticated database");
                 return Ok(false);
             }
-            // No auth configured, unsigned is valid
-            debug!("Unsigned entry allowed (no auth configured)");
-            return Ok(true);
+            // Unsigned history can be valid but never proves a signer.
+            return Ok(signer.is_none());
         }
 
         // Entry is signed but no auth configured - invalid
@@ -172,6 +184,9 @@ impl AuthValidator {
 
         // Try signature verification + permission check against each candidate
         for resolved_auth in resolved_auths {
+            if signer.is_some_and(|key| key != &resolved_auth.public_key) {
+                continue;
+            }
             // Skip keys that do not currently grant access
             if !resolved_auth.grants_access() {
                 debug!("Skipping inactive key: {:?}", resolved_auth.key_status);
