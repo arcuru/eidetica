@@ -1418,8 +1418,12 @@ impl BackendImpl for SqlxBackend {
         verified::verified_snapshot_bounded(self, tree, max_tips).await
     }
 
-    async fn verified_single_tip_contains(&self, tree: &ID, tip: &ID, member: &ID) -> Result<bool> {
-        verified::verified_single_tip_contains(self, tree, tip, member).await
+    async fn verified_frontier_for_members(
+        &self,
+        tree: &ID,
+        members: &Snapshot,
+    ) -> Result<Option<Snapshot>> {
+        verified::verified_frontier_for_members(self, tree, members).await
     }
 
     async fn verified_index_parents(&self, tree: &ID, id: &ID) -> Result<Option<Vec<ID>>> {

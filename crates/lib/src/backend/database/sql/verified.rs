@@ -60,33 +60,45 @@ pub(super) async fn verified_snapshot_bounded(
     read_frontier(backend, tree, Some(max_tips)).await
 }
 
-pub(super) async fn verified_single_tip_contains(
+pub(super) async fn verified_frontier_for_members(
     backend: &SqlxBackend,
     tree: &ID,
-    tip: &ID,
-    member: &ID,
-) -> Result<bool> {
-    // One statement observes the frontier and both statuses together. A
-    // second frontier row disproves the singleton, regardless of row order.
-    sqlx::query_scalar::<_, i32>(
-        "SELECT 1 WHERE (
-             SELECT COUNT(*) = 1 AND MIN(entry_id) = $2 FROM (
-                 SELECT entry_id FROM verified_tips WHERE tree_id = $1 LIMIT 2
-             ) AS frontier
-         ) AND EXISTS (
-             SELECT 1 FROM entries WHERE id = $2 AND tree_id = $1 AND verification_status = $4
-         ) AND EXISTS (
-             SELECT 1 FROM entries WHERE id = $3 AND tree_id = $1 AND verification_status = $4
-         )",
-    )
-    .bind(tree.to_string())
-    .bind(tip.to_string())
-    .bind(member.to_string())
-    .bind(VerificationStatus::Verified.as_db_int())
-    .fetch_optional(backend.pool())
-    .await
-    .map(|row| row.is_some())
-    .sql_context("Failed to check verified singleton membership")
+    members: &Snapshot,
+) -> Result<Option<Snapshot>> {
+    // Bound statement size even for untrusted fan-in. Wider cuts take the walk.
+    let n = members.len();
+    if n == 0 || n > 64 {
+        return Ok(None);
+    }
+    // One statement observes all statuses and the retained frontier together.
+    // Use point probes on the primary key, not a scan by tree or status.
+    let probes = (3..n + 3)
+        .map(|i| format!("EXISTS (SELECT 1 FROM entries WHERE id = ${i} AND tree_id = $1 AND verification_status = $2)"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let sql = format!(
+        "SELECT entry_id FROM (
+             SELECT entry_id FROM verified_tips WHERE tree_id = $1 LIMIT {}
+         ) AS frontier WHERE {probes}",
+        n + 1
+    );
+    // SAFETY: only a bounded count and numbered placeholders are generated.
+    let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
+        .bind(tree.to_string())
+        .bind(VerificationStatus::Verified.as_db_int());
+    for id in members {
+        query = query.bind(id.to_string());
+    }
+    let rows = query
+        .fetch_all(backend.pool())
+        .await
+        .sql_context("Failed to check verified frontier membership")?;
+    if rows.is_empty() || rows.len() > n {
+        return Ok(None);
+    }
+    Ok(Some(Snapshot::new(
+        rows.iter().map(|id| ID::parse(id)).collect::<Result<_>>()?,
+    )))
 }
 
 async fn read_frontier(
@@ -401,14 +413,25 @@ async fn insert_tip(tx: &mut sqlx::Transaction<'_, sqlx::Any>, tree: &ID, id: &I
 #[cfg(all(test, feature = "postgres"))]
 mod tests;
 
-#[cfg(all(test, feature = "sqlite"))]
-mod sqlite_tests {
+#[cfg(test)]
+mod membership_tests {
     use super::*;
     use crate::backend::BackendImpl;
 
     #[tokio::test]
     async fn verified_single_tip_contains_uses_retained_frontier() {
-        let backend = SqlxBackend::sqlite_in_memory().await.unwrap();
+        let backend = match std::env::var("TEST_BACKEND").as_deref() {
+            #[cfg(feature = "postgres")]
+            Ok("postgres") => {
+                let url =
+                    std::env::var("TEST_POSTGRES_URL").expect("Postgres test URL is required");
+                SqlxBackend::connect_postgres_isolated(&url).await.unwrap()
+            }
+            #[cfg(feature = "sqlite")]
+            _ => SqlxBackend::sqlite_in_memory().await.unwrap(),
+            #[cfg(not(feature = "sqlite"))]
+            _ => return,
+        };
         let root = Entry::root_builder().build().unwrap();
         let tree = root.id();
         backend.put(root).await.unwrap();
@@ -468,10 +491,33 @@ mod sqlite_tests {
         let sibling = child(&tree, 1, b"sibling");
         let sibling_id = sibling.id();
         backend.put(sibling).await.unwrap();
+        let members = Snapshot::from([tree.clone(), tip_id.clone(), sibling_id.clone()]);
+        assert_eq!(
+            backend
+                .verified_frontier_for_members(&tree, &members)
+                .await
+                .unwrap(),
+            None
+        );
         backend
             .update_verification_status(&sibling_id, VerificationStatus::Verified)
             .await
             .unwrap();
+        assert_eq!(
+            backend
+                .verified_frontier_for_members(&tree, &members)
+                .await
+                .unwrap(),
+            Some(Snapshot::from([tip_id.clone(), sibling_id]))
+        );
+        // An oversized frontier must not look like a complete singleton cut.
+        assert_eq!(
+            backend
+                .verified_frontier_for_members(&tree, &Snapshot::from([tip_id.clone()]))
+                .await
+                .unwrap(),
+            None
+        );
         assert!(
             !backend
                 .verified_single_tip_contains(&tree, &tip_id, &tree)

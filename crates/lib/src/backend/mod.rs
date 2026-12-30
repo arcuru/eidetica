@@ -633,17 +633,28 @@ pub trait BackendImpl: Send + Sync + Any {
         Err(BackendError::BoundedVerifiedFrontierUnsupported.into())
     }
 
+    /// Return the complete retained Verified frontier only if every requested
+    /// member exists in `tree` and is Verified in that same read. Membership
+    /// does not prove reachability from a subset of the returned tips.
+    /// Return `None` if unsupported, over budget, or missing any evidence.
+    async fn verified_frontier_for_members(
+        &self,
+        _tree: &ID,
+        _members: &Snapshot,
+    ) -> Result<Option<Snapshot>> {
+        Ok(None)
+    }
+
     /// In one coherent read, check that the retained verified frontier of
     /// `tree` is exactly `[tip]` and that both `tip` and `member` exist in
     /// `tree` with Verified status. The raw frontier is irrelevant.
     /// Backends without this proof return `false`.
-    async fn verified_single_tip_contains(
-        &self,
-        _tree: &ID,
-        _tip: &ID,
-        _member: &ID,
-    ) -> Result<bool> {
-        Ok(false)
+    async fn verified_single_tip_contains(&self, tree: &ID, tip: &ID, member: &ID) -> Result<bool> {
+        let members = Snapshot::from([tip.clone(), member.clone()]);
+        Ok(self
+            .verified_frontier_for_members(tree, &members)
+            .await?
+            .is_some_and(|frontier| frontier.tips() == std::slice::from_ref(tip)))
     }
 
     /// Nearest strict main ancestors with `_index` payloads, stopping each

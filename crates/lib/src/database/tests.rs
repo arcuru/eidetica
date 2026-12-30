@@ -986,9 +986,9 @@ async fn test_validate_parent_settings_sqlite_rechecks_warm_ancestry() -> Result
     let mut delta = Doc::new();
     delta.set("k", "candidate");
     let delta = delta.encode()?;
-    let candidate_with_store_parent = |store_parent, pin: &ID| {
+    let build = |parents: Vec<ID>, store_parent, pin: &ID| {
         Entry::builder(db.root_id().clone())
-            .set_parents(vec![tip.id()])
+            .set_parents(parents)
             .set_height(tip.height() + 1)
             .set_subtree_parents("data", vec![store_parent])
             .set_subtree_height("data", Some(store_height))
@@ -998,6 +998,8 @@ async fn test_validate_parent_settings_sqlite_rechecks_warm_ancestry() -> Result
             )?)
             .build()
     };
+    let candidate_with_store_parent =
+        |store_parent, pin: &ID| build(vec![tip.id()], store_parent, pin);
     let candidate = candidate_with_store_parent(tip.id(), &changed)?;
     let settings = Snapshot::new(vec![changed.clone()]);
     // Service submissions already exist in the raw view during validation.
@@ -1019,6 +1021,24 @@ async fn test_validate_parent_settings_sqlite_rechecks_warm_ancestry() -> Result
         db.get_historical_settings_for_entry(&stale).await?,
         PinnedSettings::Invalid
     ));
+
+    // The sole new child of our exact cut is a sibling, not an ancestor.
+    // All statuses, heights and the settings pin are otherwise valid.
+    let excluded = build(vec![changed.clone()], tip.id(), &changed)?;
+    assert!(matches!(
+        db.validate_parent_settings(&excluded).await?,
+        ParentSettings::Invalid
+    ));
+    // Nor can we peel an arbitrary number of children off the sole frontier.
+    let distant = build(vec![ancestor.clone()], history[1].clone(), db.root_id())?;
+    assert!(matches!(
+        db.validate_parent_settings(&distant).await?,
+        ParentSettings::Invalid
+    ));
+    let missing = Entry::root_builder().build()?.id();
+    let incomplete = build(vec![tip.id(), missing.clone()], tip.id(), &changed)?;
+    assert!(matches!(db.validate_parent_settings(&incomplete).await?,
+        ParentSettings::Incomplete(ids) if ids.contains(&missing)));
 
     let branch = db
         .new_transaction_at(&Snapshot::new(vec![ancestor.clone()]))
@@ -1046,6 +1066,15 @@ async fn test_validate_parent_settings_sqlite_rechecks_warm_ancestry() -> Result
         ParentSettings::Invalid
     ));
 
+    // The sibling still sees genesis settings. A join must prune that
+    // dominated pin, not use the first parent's projection or a raw union.
+    let divergent = build(vec![sibling.id(), tip.id()], tip.id(), &changed)?;
+    assert!(db.validate_entry_parents(&divergent, &settings).await?);
+    assert!(
+        !db.validate_entry_parents(&divergent, &Snapshot::from([db.root_id().clone()]))
+            .await?
+    );
+
     instance
         .demote_to_unverified(db.root_id(), ancestor)
         .await?;
@@ -1066,6 +1095,50 @@ async fn test_validate_parent_settings_sqlite_rechecks_warm_ancestry() -> Result
         db.validate_parent_settings(&candidate).await?,
         ParentSettings::Invalid
     ));
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_warm_join_matches_uncached_parent_walk() -> Result<()> {
+    use crate::{auth::validation::floors::DerivedFloors, backend::database::Sqlite};
+
+    let dir = tempfile::tempdir()?;
+    let (instance, _admin) = Instance::create_backend(
+        Box::new(Sqlite::open(dir.path().join("join.sqlite")).await?),
+        crate::NewAccount::passwordless("admin"),
+    )
+    .await?;
+    let db = Database::create(&instance, PrivateKey::generate(), Doc::new()).await?;
+    let backend = instance.require_local_engine()?;
+    let left = db.new_transaction().await?;
+    let right = db.new_transaction().await?;
+    left.get_store::<DocStore>("data")
+        .await?
+        .set("a", "left")
+        .await?;
+    right
+        .get_store::<DocStore>("data")
+        .await?
+        .set("b", "right")
+        .await?;
+    let cut = Snapshot::from([left.commit().await?, right.commit().await?]);
+    let join = Entry::builder(db.root_id().clone())
+        .set_parents(cut.tips().to_vec())
+        .set_height(3)
+        .set_subtree_parents("data", cut.tips().to_vec())
+        .set_subtree_height("data", Some(3))
+        .set_subtree_data("data", Doc::new().encode()?)
+        .build()?;
+    let floors = DerivedFloors::for_entry(backend.clone(), &join);
+    let expected = Snapshot::from([db.root_id().clone()]);
+    assert_eq!(floors.cached_settings(&cut).await?, Some(expected.clone()));
+    assert!(db.validate_entry_parents(&join, &expected).await?);
+    assert!(!db.validate_entry_parents(&join, &Snapshot::EMPTY).await?);
+    backend.clear_derived_store_state().await?;
+    assert_eq!(floors.cached_settings(&cut).await?, None);
+    assert!(db.validate_entry_parents(&join, &expected).await?);
+    assert!(!db.validate_entry_parents(&join, &Snapshot::EMPTY).await?);
     Ok(())
 }
 
