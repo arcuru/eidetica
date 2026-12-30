@@ -26,7 +26,8 @@
 //!
 //! Partitions are kept short relative to flush frequency so no entry exhausts the
 //! engine's 10-attempt retry budget mid-chaos; the final heal-and-drain always
-//! sends on attempt < 10. The PRNG is seeded, so a failing seed replays exactly.
+//! sends on attempt < 10. For the same inputs, the seed replays the write and
+//! link-toggle choices, not the engine's internal send order or timing.
 //!
 //! Note the give-up is *silent*: on the 10th failure the engine drops the entry
 //! from the retry queue (a `tracing::error!`, not a re-queue), so an exhausted

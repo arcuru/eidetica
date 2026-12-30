@@ -939,12 +939,10 @@ pub async fn cluster_get(db: &Database, key: &str) -> Result<String> {
         .await
 }
 
-/// Deterministic xorshift64* — a self-contained, dependency-free PRNG so a seed
-/// reproduces a schedule exactly. Not cryptographic; just a stable bit source
-/// the simulation fuzzers ([`super::sim_schedule_tests`],
-/// [`super::sim_fault_tests`]) drive their randomized schedules from. Seeded so
-/// a failing run replays its exact interleaving, and clock-free so nothing here
-/// reads wall time or a real RNG.
+/// Deterministic, dependency-free xorshift64* that drives the simulation fuzzers
+/// ([`super::sim_schedule_tests`], [`super::sim_fault_tests`]). The same seed
+/// gives the same draws when called in the same way; replaying choices also
+/// requires matching inputs to those draws (such as the logical pending queue).
 pub struct Prng(u64);
 
 impl Prng {

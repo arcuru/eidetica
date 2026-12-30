@@ -25,10 +25,11 @@
 //! is already covered by reordering (a delayed message is just a late delivery)
 //! and, at the link level, by the partition/heal test.
 //!
-//! Determinism matters: the PRNG is seeded, so a failing seed reproduces its
-//! exact schedule for debugging. Nothing here reads the clock or a real RNG.
+//! With matching writes and logical pending queues, a seed replays the same
+//! choices even if fanout captures different links in a different order. The
+//! seed does not control Tokio, clocks, or generated keys and entry IDs.
 
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use eidetica::{
     Cluster, Database,
@@ -38,37 +39,79 @@ use eidetica::{
 
 use super::helpers::{Prng, cluster_get, cluster_put, cluster_shared_database};
 
+const WRITES: [(usize, &str, &str); 6] = [
+    (0, "a", "0a"),
+    (1, "b", "1b"),
+    (2, "c", "2c"),
+    (0, "d", "0d"),
+    (1, "e", "1e"),
+    (2, "f", "2f"),
+];
+
 /// Wire every peer to every other for `tree` (so each write fans out to all),
 /// drain the setup pushes inline, then switch to manual delivery with an empty
 /// queue — the clean slate the schedule runs against.
-async fn full_mesh_manual(net: &mut Cluster, fabric: &SimNetwork, room: &ID) {
-    net.auto_sync_all(room).await.unwrap();
+async fn full_mesh_manual(name: &str) -> (Cluster, SimNetwork, ID, Vec<Database>) {
+    let fabric = SimNetwork::new();
+    let mut net = Cluster::builder()
+        .peers(3)
+        .transport(Arc::new(SimLoopback::new(fabric.clone())))
+        .build()
+        .await
+        .unwrap();
+    let (room, dbs) = cluster_shared_database(&mut net, name).await.unwrap();
+    net.auto_sync_all(&room).await.unwrap();
     // Any push auto-sync setup produced delivers inline here; then capture.
     net.flush_all().await.unwrap();
     fabric.set_manual_delivery(true);
     fabric.drop_all();
+    (net, fabric, room, dbs)
 }
 
-/// Interleave the `writes` with deliveries of pending messages, choosing at each
+struct ScheduleTrace {
+    seed: u64,
+    steps: Vec<String>,
+}
+
+impl fmt::Display for ScheduleTrace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "seed {}: {}", self.seed, self.steps.join(" "))
+    }
+}
+
+struct ScheduleRun {
+    written: Vec<ID>,
+    duplicated: usize,
+    trace: ScheduleTrace,
+}
+
+/// Interleave [`WRITES`] with deliveries of pending messages, choosing at each
 /// step — by the `seed`-derived schedule — whether to perform the next write
 /// (flushing its push onto the wire) or deliver one random in-flight message.
-/// Runs until every write is done and the queue is drained. Returns the ids of
-/// the entries the writes committed, for an absolute presence check.
+/// A nonzero `dup_budget` also allows duplicating rather than delivering the
+/// selected message. The budget guarantees the queue still drains.
 async fn run_schedule(
-    net: &mut Cluster,
+    net: &Cluster,
     fabric: &SimNetwork,
     room: &ID,
     dbs: &[Database],
-    writes: &[(usize, &str, &str)],
     seed: u64,
-) -> Vec<ID> {
+    mut dup_budget: usize,
+) -> ScheduleRun {
     let mut prng = Prng::new(seed);
-    let mut written: Vec<ID> = Vec::new();
+    let mut run = ScheduleRun {
+        written: Vec::new(),
+        duplicated: 0,
+        trace: ScheduleTrace {
+            seed,
+            steps: vec![],
+        },
+    };
     let mut next = 0;
 
     loop {
-        let pending = fabric.pending();
-        let more_writes = next < writes.len();
+        let pending = fabric.pending_in_route_order();
+        let more_writes = next < WRITES.len();
         if !more_writes && pending.is_empty() {
             break;
         }
@@ -77,75 +120,79 @@ async fn run_schedule(
         // coin says so — this keeps both writes and deliveries interleaving
         // rather than draining one phase fully before the other.
         if more_writes && (pending.is_empty() || prng.coin()) {
-            let (peer, key, value) = writes[next];
-            cluster_put(&dbs[peer], key, value).await.unwrap();
-            net.flush(peer).await.unwrap();
+            let (peer, key, value) = WRITES[next];
+            run.trace.steps.push(format!("write{next}@{peer}"));
+            let snapshot = async {
+                cluster_put(&dbs[peer], key, value).await?;
+                net.flush(peer).await?;
+                net.snapshot(peer, room).await
+            }
+            .await
+            .unwrap_or_else(|err| panic!("{}: write/flush/snapshot failed: {err}", run.trace));
             // Capture the writer's current tips. Usually that's just the entry it
             // committed, but if deliveries have already landed others' writes here
             // the tip is a merge — still a real entry that must survive everywhere,
             // so it belongs in the presence set either way.
-            written.extend(net.snapshot(peer, room).await.unwrap().into_tips());
-            next += 1;
-        } else {
-            let seq = pending[prng.below(pending.len())];
-            fabric.deliver(seq).await;
-        }
-    }
-
-    written
-}
-
-/// Like [`run_schedule`], but a random pending message may be *duplicated*
-/// (queued to be delivered a second time) before delivery. Duplicates are
-/// budget-capped so the queue still drains and the loop terminates. Every
-/// message is still eventually delivered — possibly more than once — so the
-/// cluster converges with no repair. Returns the committed entry ids and how
-/// many duplicates fired (so the test can confirm it exercised the path).
-async fn run_duplicating_schedule(
-    net: &mut Cluster,
-    fabric: &SimNetwork,
-    room: &ID,
-    dbs: &[Database],
-    writes: &[(usize, &str, &str)],
-    seed: u64,
-) -> (Vec<ID>, usize) {
-    let mut prng = Prng::new(seed);
-    let mut written: Vec<ID> = Vec::new();
-    let mut next = 0;
-    let mut duplicated = 0;
-    // Bound duplication so the queue is guaranteed to drain.
-    let mut dup_budget = writes.len();
-
-    loop {
-        let pending = fabric.pending();
-        let more_writes = next < writes.len();
-        if !more_writes && pending.is_empty() {
-            break;
-        }
-
-        if more_writes && (pending.is_empty() || prng.coin()) {
-            let (peer, key, value) = writes[next];
-            cluster_put(&dbs[peer], key, value).await.unwrap();
-            net.flush(peer).await.unwrap();
-            written.extend(net.snapshot(peer, room).await.unwrap().into_tips());
+            run.written.extend(snapshot.into_tips());
             next += 1;
             continue;
         }
 
-        let seq = pending[prng.below(pending.len())];
+        let push = &pending[prng.below(pending.len())];
         // 1-in-4 duplicate (budget permitting), else deliver. Duplicate queues a
-        // copy without removing the original, so both get delivered later —
-        // every arm still drives toward an empty queue.
-        if dup_budget > 0 && prng.below(4) == 0 {
-            fabric.duplicate(seq).expect("seq came from pending()");
+        // copy without removing the original, so both get delivered later.
+        let duplicate = dup_budget > 0 && prng.below(4) == 0;
+        let action = if duplicate { "duplicate" } else { "deliver" };
+        run.trace.steps.push(format!(
+            "{action}({}>{}#{})",
+            push.from, push.to, push.ordinal
+        ));
+        if duplicate {
+            assert!(
+                fabric.duplicate(push.seq).is_some(),
+                "{}: duplicate failed",
+                run.trace
+            );
             dup_budget -= 1;
-            duplicated += 1;
+            run.duplicated += 1;
         } else {
-            fabric.deliver(seq).await;
+            assert!(
+                fabric.deliver(push.seq).await,
+                "{}: delivery failed",
+                run.trace
+            );
         }
     }
 
-    (written, duplicated)
+    run
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_seed_zero_replays_logical_choices_across_fresh_clusters() {
+    const SEED: u64 = 0;
+    async fn fresh_run(dup_budget: usize) -> ScheduleRun {
+        let (net, fabric, room, dbs) = full_mesh_manual("replay").await;
+        run_schedule(&net, &fabric, &room, &dbs, SEED, dup_budget).await
+    }
+
+    for dup_budget in [0, WRITES.len()] {
+        let first = fresh_run(dup_budget).await;
+        let replay = fresh_run(dup_budget).await;
+        assert!(
+            first.trace.steps.len() > WRITES.len(),
+            "{}: no wire choices",
+            first.trace
+        );
+        assert!(
+            dup_budget == 0 || first.duplicated > 0,
+            "{}: no duplication",
+            first.trace
+        );
+        assert_eq!(
+            first.trace.steps, replay.trace.steps,
+            "seed {SEED}, duplicate budget {dup_budget}"
+        );
+    }
 }
 
 /// Across a spread of seeds: three peers each write two distinct keys in an
@@ -154,27 +201,11 @@ async fn run_duplicating_schedule(
 /// readable on every peer. This is the order-independence guarantee, fuzzed.
 #[tokio::test]
 async fn test_randomized_delivery_schedules_all_converge() {
-    let writes = [
-        (0, "a", "0a"),
-        (1, "b", "1b"),
-        (2, "c", "2c"),
-        (0, "d", "0d"),
-        (1, "e", "1e"),
-        (2, "f", "2f"),
-    ];
-
     for seed in 0..16u64 {
-        let fabric = SimNetwork::new();
-        let mut net = Cluster::builder()
-            .peers(3)
-            .transport(Arc::new(SimLoopback::new(fabric.clone())))
-            .build()
-            .await
-            .unwrap();
-        let (room, dbs) = cluster_shared_database(&mut net, "fuzz").await.unwrap();
-        full_mesh_manual(&mut net, &fabric, &room).await;
-
-        let written = run_schedule(&mut net, &fabric, &room, &dbs, &writes, seed).await;
+        let (net, fabric, room, dbs) = full_mesh_manual("fuzz").await;
+        let run = run_schedule(&net, &fabric, &room, &dbs, seed, 0).await;
+        // Captured by nextest on failure, including panics inside the invariants.
+        eprintln!("{}", run.trace);
 
         let all: Vec<usize> = (0..net.len()).collect();
         assert!(
@@ -182,12 +213,14 @@ async fn test_randomized_delivery_schedules_all_converge() {
             "seed {seed}: cluster must converge after the schedule drains"
         );
         net.assert_no_lost_entries(&all, &room).await.unwrap();
-        net.assert_all_present(&all, &room, &written).await.unwrap();
+        net.assert_all_present(&all, &room, &run.written)
+            .await
+            .unwrap();
 
         for (peer, db) in dbs.iter().enumerate() {
             net.assert_all_signed(peer, &room).await.unwrap();
             // Every write is readable everywhere, regardless of arrival order.
-            for (_, key, value) in &writes {
+            for (_, key, value) in &WRITES {
                 assert_eq!(
                     cluster_get(db, key).await.unwrap(),
                     *value,
@@ -206,30 +239,13 @@ async fn test_randomized_delivery_schedules_all_converge() {
 /// injecting one.
 #[tokio::test]
 async fn test_randomized_duplicate_delivery_is_idempotent() {
-    let writes = [
-        (0, "a", "0a"),
-        (1, "b", "1b"),
-        (2, "c", "2c"),
-        (0, "d", "0d"),
-        (1, "e", "1e"),
-        (2, "f", "2f"),
-    ];
     let mut total_duplicated = 0;
 
     for seed in 0..16u64 {
-        let fabric = SimNetwork::new();
-        let mut net = Cluster::builder()
-            .peers(3)
-            .transport(Arc::new(SimLoopback::new(fabric.clone())))
-            .build()
-            .await
-            .unwrap();
-        let (room, dbs) = cluster_shared_database(&mut net, "dup").await.unwrap();
-        full_mesh_manual(&mut net, &fabric, &room).await;
-
-        let (written, duplicated) =
-            run_duplicating_schedule(&mut net, &fabric, &room, &dbs, &writes, seed).await;
-        total_duplicated += duplicated;
+        let (net, fabric, room, dbs) = full_mesh_manual("dup").await;
+        let run = run_schedule(&net, &fabric, &room, &dbs, seed, WRITES.len()).await;
+        eprintln!("{}", run.trace);
+        total_duplicated += run.duplicated;
 
         let all: Vec<usize> = (0..net.len()).collect();
         assert!(
@@ -237,10 +253,12 @@ async fn test_randomized_duplicate_delivery_is_idempotent() {
             "seed {seed}: cluster must converge despite duplicate delivery"
         );
         net.assert_no_lost_entries(&all, &room).await.unwrap();
-        net.assert_all_present(&all, &room, &written).await.unwrap();
+        net.assert_all_present(&all, &room, &run.written)
+            .await
+            .unwrap();
         for (peer, db) in dbs.iter().enumerate() {
             net.assert_all_signed(peer, &room).await.unwrap();
-            for (_, key, value) in &writes {
+            for (_, key, value) in &WRITES {
                 assert_eq!(
                     cluster_get(db, key).await.unwrap(),
                     *value,
