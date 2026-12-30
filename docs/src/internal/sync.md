@@ -71,6 +71,29 @@ Supply HTTP through a ticket, `add_peer_address` or `register_sync_peer` to opt 
 `sync_with_ticket` remembers the ticket's explicit HTTP alternatives even when Iroh wins; later sync checks that the alternative answers as the same peer.
 Older saved addresses without local provenance remain visible but must be explicitly re-added to enable HTTP fallback.
 
+## Independent main History over Iroh
+
+For one read, sign `HistoryRequest::sign` with the reader key, expected serving Instance public key, database root and current time in milliseconds.
+Pass it and a trusted Iroh ticket address to `IrohTransport::read_main_history`.
+The reader needs no local database, peer registration or sync server.
+Both endpoints must support the `eidetica/main-history/1` ALPN; upgrade both before use.
+There is no fallback to ordinary sync, HTTP or Join. Existing sync connections still use their own ALPN.
+
+The server requires a fresh, single-use proof in the History signature domain, direct local sync enablement and a complete indexed Verified boundary.
+Only the current main cut with unchanged genesis Settings and direct or global Read is supported.
+No delegation, dependency request, historical selection, registration, route update or reverse exchange is attempted.
+The proof authorizes this read, not subsequent reads. Sign again after cancellation or failure.
+
+One bidirectional QUIC stream carries a length-prefixed JSON request and FIN, then a start context (tree, nonce, pinned tips), parent-first blocks and a matching terminal context followed by FIN.
+Each block header gives the canonical Entry CID and total length. Frames use a big-endian 16-bit length; raw chunks fill 32 KiB except the last.
+The reader checks canonical bytes, IDs, parent closure and the exact frontier. Treat every block as provisional until the call returns the cut; discard partial output on any error.
+This is not signature verification, import or replica admission.
+
+The request is capped at 16 KiB, frames at 32 KiB and blocks at 8 MiB.
+The main walk allows 32,768 reads, 128 MiB of reads (non-root blocks count twice), 65,536 edges and 16,384 index slots, separate from the bounded local policy fold.
+The server admits four concurrent History streams per listener without a wait queue. The producer waits for each block write before continuing.
+Each endpoint limits the whole exchange to 30 seconds after connection setup, including stalls during proof, delivery or consumption.
+
 ## Delegated database dependencies
 
 Verification can discover that an entry's delegated authentication snapshot is missing or present but not locally Verified.

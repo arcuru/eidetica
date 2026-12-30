@@ -18,9 +18,9 @@ use super::{
     peer_manager::PeerManager,
     peer_types::Address,
     protocol::{
-        BootstrapResponse, HandshakeRequest, HandshakeResponse, IncrementalResponse,
-        PROTOCOL_VERSION, RequestContext, SyncRequest, SyncRequestAuth, SyncResponse,
-        SyncTreeRequest,
+        BootstrapResponse, HandshakeRequest, HandshakeResponse, HistoryRequest,
+        IncrementalResponse, PROTOCOL_VERSION, RequestContext, SyncRequest, SyncRequestAuth,
+        SyncResponse, SyncTreeRequest,
     },
     transports::http::HttpTransport,
 };
@@ -36,6 +36,35 @@ use crate::{
     sync::error::SyncError,
 };
 
+/// Backpressured output for a single pinned History read.
+pub struct HistorySink(pub(super) tokio::sync::mpsc::Sender<HistoryBlock>);
+
+pub(super) struct HistoryBlock {
+    pub cut: Snapshot,
+    pub id: ID,
+    pub bytes: Vec<u8>,
+    pub written: tokio::sync::oneshot::Sender<()>,
+}
+
+impl HistorySink {
+    /// Deliver a provisional canonical block. Completion requires the final cut.
+    pub async fn block(&self, cut: &Snapshot, id: &ID, bytes: Vec<u8>) -> Result<()> {
+        let cancelled = || SyncError::Network("history cancelled".into());
+        let (written, ack) = tokio::sync::oneshot::channel();
+        self.0
+            .send(HistoryBlock {
+                cut: cut.clone(),
+                id: id.clone(),
+                bytes,
+                written,
+            })
+            .await
+            .map_err(|_| cancelled())?;
+        ack.await.map_err(|_| cancelled())?;
+        Ok(())
+    }
+}
+
 /// Trait for handling sync requests with database access.
 ///
 /// Implementations of this trait can process sync requests and generate
@@ -43,6 +72,15 @@ use crate::{
 /// storing and retrieving entries.
 #[async_trait]
 pub trait SyncHandler: Send + std::marker::Sync {
+    /// Independent History capability. Never dispatch through legacy sync.
+    async fn handle_history(
+        &self,
+        _request: &HistoryRequest,
+        _sink: HistorySink,
+    ) -> Result<Snapshot> {
+        Err(SyncError::PermissionDenied("history unavailable".into()).into())
+    }
+
     /// Handle a sync request and generate an appropriate response.
     ///
     /// This is the main entry point for processing sync messages,
@@ -75,16 +113,32 @@ fn check_request_freshness(now: u64, timestamp_ms: u64) -> Result<()> {
     Ok(())
 }
 
+type NonceTable = Mutex<HashMap<(PublicKey, Vec<u8>), u64>>;
+
 /// In-memory single-use guard shared by all handlers of a live instance.
 #[derive(Default)]
 pub(crate) struct SpentRequestNonces {
-    timestamps: Mutex<HashMap<(PublicKey, Vec<u8>), u64>>,
+    timestamps: NonceTable,
+    // Separate signature domain. Never scan an unbounded legacy table for History.
+    history: NonceTable,
 }
 
 impl SpentRequestNonces {
     fn consume(&self, instance: &Instance, auth: &SyncRequestAuth) -> Result<()> {
-        let mut spent = self
-            .timestamps
+        Self::consume_bounded(&self.timestamps, instance, auth, usize::MAX)
+    }
+
+    fn consume_history(&self, instance: &Instance, auth: &SyncRequestAuth) -> Result<()> {
+        Self::consume_bounded(&self.history, instance, auth, 4096)
+    }
+
+    fn consume_bounded(
+        timestamps: &NonceTable,
+        instance: &Instance,
+        auth: &SyncRequestAuth,
+        capacity: usize,
+    ) -> Result<()> {
+        let mut spent = timestamps
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Recheck freshness under the lock: another handler may already have
@@ -94,6 +148,9 @@ impl SpentRequestNonces {
 
         // Retain only nonces whose timestamps are still in the freshness window.
         spent.retain(|_, timestamp_ms| now.abs_diff(*timestamp_ms) <= MAX_REQUEST_AGE_MS);
+        if spent.len() >= capacity {
+            return Err(SyncError::PermissionDenied("request budget exhausted".into()).into());
+        }
         let hash_map::Entry::Vacant(slot) = spent.entry((auth.key.clone(), auth.nonce.clone()))
         else {
             return Err(
@@ -248,36 +305,21 @@ impl SyncHandlerImpl {
     /// Internal, single-purpose read. No route updates, enrollment, historical
     /// selection or dependency disclosure. Only a successful return completes
     /// the stream; the sink must discard partial results on error or cancellation.
-    #[allow(dead_code)] // Not dispatched on the existing wire protocol.
     pub(super) async fn serve_main_history(
         &self,
-        request: &SyncTreeRequest,
+        request: &HistoryRequest,
         limits: super::history::WalkLimits,
         sink: impl AsyncFnMut(&Snapshot, &ID, Vec<u8>) -> Result<()>,
     ) -> Result<Snapshot> {
-        if !request.our_tips.is_empty()
-            || !request.dependency_path.is_empty()
-            || request.bounds.is_some()
-            || request.requested_permission.is_some()
-            || request.requesting_key_name.is_some()
-            || request
-                .auth
-                .as_ref()
-                .is_some_and(SyncRequestAuth::requires_direct_key)
-        {
-            return Err(SyncError::PermissionDenied("unsupported history selection".into()).into());
-        }
         let tree = &request.tree_id;
-        let key = self.authenticate_request(request)?;
-        if request
-            .requesting_key
-            .as_ref()
-            .is_some_and(|claimed| *claimed != key)
-            || tree == &self.sync_tree_id
-        {
+        if tree == &self.sync_tree_id {
             return Err(SyncError::PermissionDenied("history unavailable".into()).into());
         }
         let instance = self.instance()?;
+        request.verify(&instance.id())?;
+        instance
+            .spent_request_nonces()
+            .consume_history(&instance, &request.auth)?;
         let backend = instance.require_local_engine()?;
         // Keep _sync policy admission local to an instance with a device key.
         instance.signing_key()?;
@@ -288,7 +330,7 @@ impl SyncHandlerImpl {
         {
             return Err(SyncError::PermissionDenied("history unavailable".into()).into());
         }
-        super::history::serve_main(backend.as_ref(), tree, &key, limits, sink).await
+        super::history::serve_main(backend.as_ref(), tree, &request.auth.key, limits, sink).await
     }
 
     async fn handle_bounded_sync(&self, request: &SyncTreeRequest) -> Result<SyncResponse> {
@@ -601,6 +643,19 @@ fn allows_incoming_route_updates(context: &RequestContext) -> bool {
 
 #[async_trait]
 impl SyncHandler for SyncHandlerImpl {
+    async fn handle_history(
+        &self,
+        request: &HistoryRequest,
+        sink: HistorySink,
+    ) -> Result<Snapshot> {
+        self.serve_main_history(
+            request,
+            super::transport::HISTORY_LIMITS,
+            async move |cut, id, bytes| sink.block(cut, id, bytes).await,
+        )
+        .await
+    }
+
     async fn handle_request(
         &self,
         request: &SyncRequest,
