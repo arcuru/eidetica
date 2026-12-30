@@ -12,6 +12,35 @@ use super::{
 };
 use crate::{Result, backend::database::sorting, backend::errors::BackendError, entry::ID};
 
+impl super::super::CaptureFrontiers for super::InMemory {
+    async fn capture_frontiers(
+        &self,
+        tree: &ID,
+        max_tips: usize,
+    ) -> Result<Option<(crate::Snapshot, crate::Snapshot)>> {
+        let inner = self.inner.read().unwrap();
+        let Some(state) = inner
+            .verified
+            .get(tree)
+            .filter(|state| !state.frontier.is_empty())
+        else {
+            return Ok(None);
+        };
+        let stores = state
+            .store_state
+            .as_ref()
+            .ok_or(BackendError::BoundedVerifiedFrontierUnsupported)?;
+        let settings = stores.get(crate::constants::SETTINGS);
+        if state.frontier.len() > max_tips || settings.is_some_and(|tips| tips.len() > max_tips) {
+            return Err(BackendError::VerifiedFrontierTooLarge { max_tips }.into());
+        }
+        Ok(Some((
+            crate::Snapshot::new(state.frontier.iter().cloned().collect()),
+            crate::Snapshot::new(settings.into_iter().flatten().cloned().collect()),
+        )))
+    }
+}
+
 /// Never give an unresolved Store parent a synthetic height.
 fn ids_with_subtree_heights(
     inner: &InMemoryInner,

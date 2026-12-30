@@ -95,6 +95,48 @@ pub async fn store_snapshot(backend: &SqlxBackend, tree: &ID, store: &str) -> Re
     rows.into_iter().map(|(id,)| ID::parse(&id)).collect()
 }
 
+impl super::super::CaptureFrontiers for SqlxBackend {
+    async fn capture_frontiers(
+        &self,
+        tree: &ID,
+        max_tips: usize,
+    ) -> Result<Option<(Snapshot, Snapshot)>> {
+        // One statement snapshot even under READ COMMITTED. Each arm has its
+        // own sentinel: a main merge need not consume any Settings tips.
+        let limit = i64::try_from(max_tips.saturating_add(1)).unwrap_or(i64::MAX);
+        let rows: Vec<(i32, String)> = sqlx::query_as(
+            "SELECT 0, entry_id FROM (
+                 SELECT entry_id FROM verified_tips WHERE tree_id = $1 LIMIT $3
+             ) AS main
+             UNION ALL
+             SELECT 1, entry_id FROM (
+                 SELECT entry_id FROM verified_store_tips WHERE tree_id = $1 AND store_name = $2 LIMIT $3
+             ) AS settings",
+        )
+        .bind(tree.to_string())
+        .bind(crate::constants::SETTINGS)
+        .bind(limit)
+        .fetch_all(self.pool())
+        .await
+        .sql_context("Failed to read Verified Capture frontiers")?;
+        #[cfg(test)]
+        pause_after_tips_query(tree).await;
+        let main_count = rows.iter().filter(|(kind, _)| *kind == 0).count();
+        if main_count > max_tips || rows.len() - main_count > max_tips {
+            return Err(BackendError::VerifiedFrontierTooLarge { max_tips }.into());
+        }
+        if main_count == 0 {
+            return Ok(None);
+        }
+        let (mut main, mut settings) = (Vec::new(), Vec::new());
+        for (kind, id) in rows {
+            let tips = if kind == 0 { &mut main } else { &mut settings };
+            tips.push(ID::parse(&id)?);
+        }
+        Ok(Some((Snapshot::new(main), Snapshot::new(settings))))
+    }
+}
+
 pub async fn try_verified_store_boundary(
     backend: &SqlxBackend,
     tree: &ID,
@@ -1123,15 +1165,26 @@ mod atomic_tips_tests {
     use crate::backend::{BackendImpl, VerificationStatus};
     use std::sync::Arc;
 
-    #[tokio::test]
-    async fn current_tips_query_returns_its_own_snapshot_after_concurrent_write() {
-        check_current_cut(false).await;
-        check_current_cut(true).await;
+    enum Read {
+        Raw,
+        Verified,
+        Capture,
     }
 
-    async fn check_current_cut(verified: bool) {
+    #[tokio::test]
+    async fn current_tips_query_returns_its_own_snapshot_after_concurrent_write() {
+        for read in [Read::Raw, Read::Verified, Read::Capture] {
+            check_current_cut(read).await;
+        }
+    }
+
+    async fn check_current_cut(read: Read) {
+        use crate::{backend::database::CaptureFrontiers, constants::SETTINGS};
+
         let backend = concurrent_snapshot_test_backend().await;
-        let store = "post_query_race";
+        let verified = !matches!(read, Read::Raw);
+        let capture = matches!(read, Read::Capture);
+        let store = if capture { SETTINGS } else { "post_query_race" };
         let root = Entry::root_builder()
             .set_subtree_data(store, b"post_root")
             .build()
@@ -1154,6 +1207,14 @@ mod atomic_tips_tests {
         let reader_backend = Arc::clone(&backend);
         let reader_root = root_id.clone();
         let read_task = tokio::spawn(async move {
+            if capture {
+                let (main, settings) = reader_backend
+                    .capture_frontiers(&reader_root, 64)
+                    .await?
+                    .unwrap();
+                assert_eq!(main.tips(), std::slice::from_ref(&reader_root));
+                return Ok(settings.tips().to_vec());
+            }
             store_snapshot_at(
                 &reader_backend,
                 &reader_root,
@@ -1181,6 +1242,13 @@ mod atomic_tips_tests {
         resume_tx.send(()).unwrap();
 
         assert_eq!(read_task.await.unwrap().unwrap(), vec![root_id.clone()]);
+        if capture {
+            let new = Snapshot::from([child_id.clone()]);
+            assert_eq!(
+                backend.capture_frontiers(&root_id, 64).await.unwrap(),
+                Some((new.clone(), new))
+            );
+        }
         assert_eq!(
             store_snapshot(&backend, &root_id, store).await.unwrap(),
             vec![child_id]
