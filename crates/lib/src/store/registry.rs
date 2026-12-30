@@ -170,7 +170,7 @@ impl Registry {
             .map(|(_, entry)| entry)
     }
 
-    fn is_entry_not_found(&self, error: &crate::Error) -> bool {
+    pub(crate) fn is_entry_not_found(&self, error: &crate::Error) -> bool {
         matches!(
             error,
             crate::Error::Store(e)
