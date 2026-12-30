@@ -10,7 +10,7 @@ mod server;
 mod wire;
 
 pub use client::ReadClient;
-pub use server::ReadServer;
+pub use server::{ReadProfile, ReadServer};
 
 use crate::{ID, state::ReadContext};
 

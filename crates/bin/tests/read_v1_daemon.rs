@@ -18,7 +18,11 @@ use eidetica::{
     service::read_v1::{ReadClient, ReadError, Source},
     state::{ReadScope, StateReader},
     store::DocStore,
-    sync::{Address, transports::http::HttpTransport},
+    sync::{
+        Address,
+        protocol::{SyncRequest, SyncResponse},
+        transports::http::HttpTransport,
+    },
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy, copy_bidirectional},
@@ -194,6 +198,7 @@ async fn daemon_read_v1_capture_and_restart() {
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(client.advertised_read_operations(), ["capture"]);
     assert!(matches!(
         timeout(RPC_TIMEOUT, client.capture(&local_key, &database))
             .await
@@ -247,6 +252,7 @@ async fn daemon_read_v1_capture_and_restart() {
     let _unused = tokio::net::TcpListener::bind(bind).await.unwrap();
     timeout(RPC_TIMEOUT, async {
         let plain = ReadClient::connect(&socket).await.unwrap();
+        assert_eq!(plain.advertised_read_operations(), ["capture"]);
         assert_eq!(plain.capture(&key, &database).await.unwrap().at, expected);
     })
     .await
@@ -328,8 +334,26 @@ async fn check_peer(
             .unwrap(),
         "persistent synthetic data"
     );
+    // The peer route still accepts incoming Entries. Replay the known root
+    // without advancing the Verified cut used by the restart check.
     let http = reqwest::Client::new();
-    for path in ["login", "eidetica.service.v1.Reads/Read"] {
+    let root = db.get_entry(database).await.unwrap();
+    let response = http
+        .post(format!("http://{bind}/api/v0"))
+        .json(&SyncRequest::SendEntries(vec![root]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert!(matches!(
+        response.json::<SyncResponse>().await.unwrap(),
+        SyncResponse::Ack
+    ));
+    for path in [
+        "login",
+        "eidetica.service.v1.Reads/GetCapabilities",
+        "eidetica.service.v1.Reads/Read",
+    ] {
         let response = http
             .post(format!("http://{bind}/{path}"))
             .send()

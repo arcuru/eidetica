@@ -15,6 +15,9 @@ message Capabilities {
   uint32 revision = 1;
   bytes producer = 2; // Opaque 16-byte serving incarnation; scoped to the UDS peer.
   reserved 3 to 6;
+  // Unique operation names on this Reads listener, not permissions or peer
+  // features. Older revision-1 servers omit this list and implement Capture.
+  repeated string read_operations = 16;
 }
 
 message ReadInput {

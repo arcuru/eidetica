@@ -34,6 +34,21 @@ const CAPTURE_DISCOVERED: usize = 8192;
 // Counts main and Settings edges, including across committed delegation hops.
 const CAPTURE_EDGES: usize = 8192;
 
+const CAPTURE: &str = "capture";
+
+/// Fixed local read profile, independent of any peer transports on the Instance.
+#[derive(Clone, Copy)]
+pub struct ReadProfile {
+    operations: &'static [&'static str],
+}
+
+impl ReadProfile {
+    /// Only authenticated Capture, not the full Database service.
+    pub const CAPTURE_ONLY: Self = Self {
+        operations: &[CAPTURE],
+    };
+}
+
 /// Owner of a distinct, read-only Unix socket. Uses the same path, locking and
 /// permission rules as the existing local service; does not open another backend.
 pub struct ReadServer {
@@ -42,12 +57,22 @@ pub struct ReadServer {
 }
 
 impl ReadServer {
-    /// Bind the protected Unix socket on a locally owned engine.
+    /// Bind a Capture-only protected Unix socket on a locally owned engine.
     pub async fn bind(instance: Instance, path: impl Into<PathBuf>) -> crate::Result<Self> {
+        Self::bind_with_profile(instance, path, ReadProfile::CAPTURE_ONLY).await
+    }
+
+    /// Bind the selected local read profile without enabling peer services.
+    pub async fn bind_with_profile(
+        instance: Instance,
+        path: impl Into<PathBuf>,
+        profile: ReadProfile,
+    ) -> crate::Result<Self> {
         instance.require_local_engine()?;
         Ok(Self {
             socket: BoundSocket::bind(path.into()).await?,
             service: ReadService {
+                profile,
                 instance,
                 producer: *uuid::Uuid::new_v4().as_bytes(),
                 reads: Arc::new(Semaphore::new(ACTIVE_READS)),
@@ -98,6 +123,7 @@ fn checked_request_body(body: Body) -> Body {
 type ReadFrames = Pin<Box<dyn Stream<Item = Result<ReadFrame, Status>> + Send>>;
 
 struct ReadService {
+    profile: ReadProfile,
     instance: Instance,
     producer: [u8; 16],
     reads: Arc<Semaphore>,
@@ -115,6 +141,12 @@ impl reads_server::Reads for ReadService {
         Ok(Response::new(Capabilities {
             revision: REVISION,
             producer: self.producer.to_vec(),
+            read_operations: self
+                .profile
+                .operations
+                .iter()
+                .map(|&op| op.into())
+                .collect(),
         }))
     }
 
@@ -134,12 +166,22 @@ impl reads_server::Reads for ReadService {
         let instance = self.instance.clone();
         let admission = self.admission.clone();
         let producer = self.producer;
+        let profile = self.profile;
         let query_lease = InputLease::new(permit);
         let response = async_stream::try_stream! {
             let query = match query_lease.next_input(&mut input).await? {
                 Some(read_input::Frame::Query(q)) => q,
                 _ => Err(Status::invalid_argument("expected read query"))?,
             };
+            // Gate even clients that skip discovery, before proof or engine work.
+            let enabled = match &query.operation {
+                Some(query::Operation::Capture(_)) => profile.operations.contains(&CAPTURE),
+                None => false,
+            };
+            if !enabled {
+                yield terminal(Outcome::Unsupported, None);
+                return;
+            }
             let plan = match Plan::parse(query) {
                 Ok(plan) => plan,
                 Err(error) => { yield failure(error)?; return; }
