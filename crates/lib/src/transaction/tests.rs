@@ -1,5 +1,7 @@
 //! Tests for the transaction module.
 
+mod record_staging;
+
 use super::*;
 
 use crate::{
