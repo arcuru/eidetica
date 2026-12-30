@@ -66,15 +66,31 @@ enum Script {
     LimitAfterStart,
     MissingTerminal,
     LostTrailers,
+    Metadata(MetadataScript),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MetadataScript {
+    Absent,
+    AbsentWithHttpError,
+    MissingResult,
+    ChangedProducer,
+    NoncanonicalId,
+    Failure,
 }
 
 #[derive(Clone, Copy)]
 struct ScriptedRead;
 
+#[derive(Clone, Copy)]
+struct ScriptedCapabilities;
+
 #[derive(Clone, Copy, Debug)]
 enum ResponseFraming {
     Original,
     Chunked,
+    ExtraCapabilities,
+    ExtraMetadata,
     PartialHeader,
     PartialPayload,
 }
@@ -149,6 +165,32 @@ impl HttpBody for FramedBody {
             .data_mut()
             .filter(|data| data.len() > 2 && !matches!(self.framing, ResponseFraming::Original))
         {
+            if matches!(self.framing, ResponseFraming::ExtraCapabilities) {
+                append_reply(
+                    data,
+                    Capabilities {
+                        revision: REVISION,
+                        producer: PRODUCER.to_vec(),
+                        instance_metadata: false,
+                    },
+                );
+            }
+            if matches!(self.framing, ResponseFraming::ExtraMetadata) {
+                // Contradict a clean absence with a second, valid reply.
+                let reply = InstanceMetadataReply {
+                    revision: REVISION,
+                    producer: PRODUCER.to_vec(),
+                    result: Some(instance_metadata_reply::Result::Metadata(
+                        PublicInstanceMetadata {
+                            public_key: key().public_key().to_prefixed_string(),
+                            users_db: FIXTURE_DB.into(),
+                            databases_db: FIXTURE_DB.into(),
+                            sync_db: None,
+                        },
+                    )),
+                };
+                append_reply(data, reply);
+            }
             // Split within the gRPC header to exercise reassembly across DATA frames.
             let head = Frame::data(data.split_to(2));
             self.queued = Some(frame);
@@ -159,7 +201,10 @@ impl HttpBody for FramedBody {
             }
             self.completion.apply(trailers);
             let suffix: &'static [u8] = match self.framing {
-                ResponseFraming::Original | ResponseFraming::Chunked => &[],
+                ResponseFraming::Original
+                | ResponseFraming::Chunked
+                | ResponseFraming::ExtraCapabilities
+                | ResponseFraming::ExtraMetadata => &[],
                 ResponseFraming::PartialHeader => &[0, 0],
                 ResponseFraming::PartialPayload => &[0, 0, 0, 0, 2, 0x0a],
             };
@@ -172,6 +217,14 @@ impl HttpBody for FramedBody {
     }
 }
 
+fn append_reply(data: &mut Bytes, reply: impl prost::Message) {
+    let mut joined = data.to_vec();
+    joined.push(0);
+    joined.extend(u32::try_from(reply.encoded_len()).unwrap().to_be_bytes());
+    reply.encode(&mut joined).unwrap();
+    *data = joined.into();
+}
+
 #[tonic::async_trait]
 impl reads_server::Reads for Script {
     type ReadStream = Pin<Box<dyn Stream<Item = Result<ReadFrame, Status>> + Send>>;
@@ -180,10 +233,49 @@ impl reads_server::Reads for Script {
         &self,
         _: Request<CapabilityRequest>,
     ) -> Result<Response<Capabilities>, Status> {
-        Ok(Response::new(Capabilities {
+        let mut response = Response::new(Capabilities {
             revision: REVISION,
             producer: PRODUCER.to_vec(),
-        }))
+            instance_metadata: matches!(self, Self::Metadata(_)),
+        });
+        response.extensions_mut().insert(ScriptedCapabilities);
+        Ok(response)
+    }
+
+    async fn get_instance_metadata(
+        &self,
+        request: Request<InstanceMetadataRequest>,
+    ) -> Result<Response<InstanceMetadataReply>, Status> {
+        use instance_metadata_reply::Result as MetadataResult;
+
+        let Self::Metadata(script) = self else {
+            return Err(Status::unimplemented("metadata is disabled"));
+        };
+        let request = request.into_inner();
+        assert_eq!(request.revision, REVISION);
+        assert_eq!(request.producer, PRODUCER);
+        let mut reply = InstanceMetadataReply {
+            revision: REVISION,
+            producer: PRODUCER.to_vec(),
+            result: Some(MetadataResult::Absent(MetadataAbsent {})),
+        };
+        match script {
+            MetadataScript::Absent | MetadataScript::AbsentWithHttpError => {}
+            MetadataScript::MissingResult => reply.result = None,
+            MetadataScript::ChangedProducer => reply.producer[0] ^= 1,
+            MetadataScript::NoncanonicalId => {
+                reply.result = Some(MetadataResult::Metadata(PublicInstanceMetadata {
+                    public_key: key().public_key().to_prefixed_string(),
+                    users_db: FIXTURE_DB.into(),
+                    databases_db: FIXTURE_DB.into(),
+                    sync_db: Some(FIXTURE_DB.to_ascii_uppercase()),
+                }));
+            }
+            MetadataScript::Failure => return Err(Status::internal("injected backend failure")),
+        }
+        let mut response = Response::new(reply);
+        response.extensions_mut().insert(ScriptedRead);
+        Ok(response)
     }
 
     async fn read(
@@ -280,6 +372,32 @@ async fn scripted_capture_response(
     completion: ResponseStatus,
     framing: ResponseFraming,
 ) -> Result<super::Source, ReadError> {
+    let (_dir, client, stop, task) = scripted_server(script, initial, completion, framing).await;
+    let client = client.unwrap();
+    let db = ID::parse(FIXTURE_DB).unwrap();
+    let result = timeout(Duration::from_secs(5), client.capture(&key, &db))
+        .await
+        .unwrap();
+    drop((client, stop));
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    result
+}
+
+async fn scripted_server(
+    script: Script,
+    initial: ResponseStatus,
+    completion: ResponseStatus,
+    framing: ResponseFraming,
+) -> (
+    tempfile::TempDir,
+    Result<ReadClient, ReadError>,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
+) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("read.sock");
     let incoming = UnixListenerStream::new(UnixListener::bind(&path).unwrap());
@@ -290,7 +408,13 @@ async fn scripted_capture_response(
             // from the service's gRPC response before encoding it.
             .layer(MapResponseLayer::new(
                 move |mut response: http::Response<Body>| {
-                    if response.extensions().get::<ScriptedRead>().is_some() {
+                    let extensions = response.extensions();
+                    let scripted = if matches!(framing, ResponseFraming::ExtraCapabilities) {
+                        extensions.get::<ScriptedCapabilities>().is_some()
+                    } else {
+                        extensions.get::<ScriptedRead>().is_some()
+                    };
+                    if scripted {
                         if matches!(initial, ResponseStatus::HttpError) {
                             *response.status_mut() = http::StatusCode::INTERNAL_SERVER_ERROR;
                         }
@@ -316,18 +440,10 @@ async fn scripted_capture_response(
                 let _ = shutdown.await;
             }),
     );
-    let client = ReadClient::connect(path).await.unwrap();
-    let db = ID::parse(FIXTURE_DB).unwrap();
-    let result = timeout(Duration::from_secs(5), client.capture(&key, &db))
+    let client = timeout(Duration::from_secs(5), ReadClient::connect(path))
         .await
         .unwrap();
-    drop((client, stop));
-    timeout(Duration::from_secs(5), task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    result
+    (dir, client, stop, task)
 }
 
 #[tokio::test]
@@ -373,6 +489,197 @@ async fn missing_start_cut_is_invalid_data() {
         matches!(result, Err(ReadError::InvalidData(_))),
         "{result:?}"
     );
+}
+
+#[tokio::test]
+async fn capabilities_require_one_ok_reply() {
+    for framing in [
+        ResponseFraming::Original,
+        ResponseFraming::ExtraCapabilities,
+    ] {
+        let (_dir, result, stop, task) = scripted_server(
+            Script::Metadata(MetadataScript::Absent),
+            ResponseStatus::Original,
+            ResponseStatus::SingleOk,
+            framing,
+        )
+        .await;
+        if matches!(framing, ResponseFraming::ExtraCapabilities) {
+            assert!(
+                matches!(result, Err(ReadError::Incomplete)),
+                "accepted conflicting capability replies"
+            );
+        } else {
+            assert!(result.is_ok(), "rejected a single capability reply");
+        }
+        drop((result, stop));
+        timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn metadata_rejects_contradictory_ok_replies() {
+    for framing in [ResponseFraming::Chunked, ResponseFraming::ExtraMetadata] {
+        let (_dir, client, stop, task) = scripted_server(
+            Script::Metadata(MetadataScript::Absent),
+            ResponseStatus::Original,
+            ResponseStatus::SingleOk,
+            framing,
+        )
+        .await;
+        let client = client.unwrap();
+        let result = client.get_instance_metadata().await;
+        if matches!(framing, ResponseFraming::ExtraMetadata) {
+            assert!(matches!(result, Err(ReadError::Incomplete)), "{result:?}");
+        } else {
+            assert!(result.unwrap().is_none());
+        }
+        drop((client, stop));
+        timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn metadata_distinguishes_absence_from_failure() {
+    for script in [
+        MetadataScript::Absent,
+        MetadataScript::AbsentWithHttpError,
+        MetadataScript::MissingResult,
+        MetadataScript::ChangedProducer,
+        MetadataScript::NoncanonicalId,
+        MetadataScript::Failure,
+    ] {
+        let (_dir, client, stop, task) = scripted_server(
+            Script::Metadata(script),
+            match script {
+                MetadataScript::AbsentWithHttpError => ResponseStatus::HttpError,
+                _ => ResponseStatus::Original,
+            },
+            ResponseStatus::Original,
+            ResponseFraming::Original,
+        )
+        .await;
+        let client = client.unwrap();
+        let result = client.get_instance_metadata().await;
+        match script {
+            MetadataScript::Absent => assert!(result.unwrap().is_none()),
+            MetadataScript::AbsentWithHttpError | MetadataScript::Failure => {
+                assert!(matches!(result, Err(ReadError::Incomplete)))
+            }
+            _ => assert!(
+                matches!(result, Err(ReadError::InvalidData(_))),
+                "{result:?}"
+            ),
+        }
+        drop((client, stop));
+        timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn metadata_is_opt_in_and_bound_to_the_serving_incarnation() {
+    let (instance, _) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("v1-admin"),
+    )
+    .await
+    .unwrap();
+    let db = Database::create(&instance, key(), Doc::new())
+        .await
+        .unwrap();
+    let outsider = DatabaseKey::new(PrivateKey::generate());
+    let native = instance
+        .backend()
+        .get_instance_metadata()
+        .await
+        .unwrap()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let mut old_producer = Vec::new();
+    for enabled in [false, true] {
+        let server = ReadServer::bind(instance.clone(), &path).await.unwrap();
+        let server = if enabled {
+            server.with_instance_metadata()
+        } else {
+            server
+        };
+        let (stop, shutdown) = watch::channel(());
+        let task = tokio::spawn(server.run(shutdown));
+        let channel = Endpoint::from_shared(format!("unix:{}", path.display()))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut raw = reads_client::ReadsClient::new(channel);
+        let caps = raw
+            .get_capabilities(CapabilityRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(caps.instance_metadata, enabled);
+        let client = ReadClient::connect(&path).await.unwrap();
+        let result = client.get_instance_metadata().await;
+        if enabled {
+            let metadata = result.unwrap().unwrap();
+            assert_eq!(metadata.id, native.id);
+            assert_eq!(metadata.users_db, native.users_db);
+            assert_eq!(metadata.databases_db, native.databases_db);
+            assert_eq!(metadata.sync_db, native.sync_db);
+            for (revision, producer, code) in [
+                (
+                    REVISION + 1,
+                    caps.producer.clone(),
+                    tonic::Code::Unimplemented,
+                ),
+                (
+                    REVISION,
+                    old_producer.clone(),
+                    tonic::Code::FailedPrecondition,
+                ),
+            ] {
+                let error = raw
+                    .get_instance_metadata(InstanceMetadataRequest { revision, producer })
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code(), code);
+            }
+            // Socket access and a successful metadata call grant no database Read.
+            assert!(matches!(
+                client.capture(&outsider, db.root_id()).await,
+                Err(ReadError::Denied)
+            ));
+        } else {
+            assert!(matches!(result, Err(ReadError::Unsupported)));
+            let error = raw
+                .get_instance_metadata(InstanceMetadataRequest {
+                    revision: REVISION,
+                    producer: caps.producer.clone(),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::Unimplemented);
+            old_producer = caps.producer;
+        }
+        drop((raw, client, stop));
+        timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
 }
 
 #[tokio::test]

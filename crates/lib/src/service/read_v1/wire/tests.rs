@@ -4,8 +4,8 @@ use prost::Message;
 use tokio::{sync::watch, time::timeout};
 
 use super::{
-    Capture, MAX_DELEGATION_STEPS, MESSAGE_BYTES, Query, REVISION, ReadInput, identity, query,
-    read_input,
+    Capabilities, Capture, MAX_DELEGATION_STEPS, MESSAGE_BYTES, Query, REVISION, ReadInput,
+    identity, query, read_input,
 };
 use crate::{
     Database, DatabaseKey, Error, Instance, NewAccount, PrivateKey,
@@ -18,6 +18,41 @@ use crate::{
     service::read_v1::{ReadClient, ReadError, ReadServer},
     state::{ReadScope, StateError, StateReader},
 };
+
+#[test]
+fn instance_metadata_capability_ignores_retired_tags() {
+    for tag in [3u8, 4, 5, 6, 7, 8, 12] {
+        let reply = Capabilities::decode(&[tag << 3, 1][..]).unwrap();
+        assert!(!reply.instance_metadata, "retired tag {tag}");
+    }
+}
+
+#[test]
+fn instance_metadata_capability_emits_only_tag_15() {
+    #[derive(Clone, PartialEq, Message)]
+    struct DraftMetadataCapability {
+        #[prost(bool, tag = "7")]
+        instance_metadata: bool,
+    }
+
+    assert!(Capabilities::default().encode_to_vec().is_empty());
+    let encoded = Capabilities {
+        instance_metadata: true,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    assert_eq!(encoded, [0x78, 1]); // tag 15, varint true
+    assert!(
+        Capabilities::decode(encoded.as_slice())
+            .unwrap()
+            .instance_metadata
+    );
+    assert!(
+        !DraftMetadataCapability::decode(encoded.as_slice())
+            .unwrap()
+            .instance_metadata
+    );
+}
 
 async fn with_capture<F>(check: impl FnOnce(Instance, Database, ReadClient) -> F)
 where
