@@ -1,12 +1,13 @@
-//! Private acquisition only: no network, admission or account activation.
+//! Private acquisition and verification: no network, public admission or activation.
 
-use std::{io::ErrorKind, time::Duration};
+use std::{collections::HashMap, io::ErrorKind, time::Duration};
 
 use tokio::sync::mpsc;
 
-use super::{Sync, next_frontier, source, watch_frontier};
+use super::{Sync, delegated_target, next_frontier, source, watch_frontier};
 use crate::{
     AccountSession, Database, Entry, Error, Instance, NewAccount, Result, Snapshot,
+    auth::crypto::generate_keypair,
     backend::{
         VerificationStatus,
         database::{
@@ -17,6 +18,7 @@ use crate::{
             },
         },
     },
+    crdt::Doc,
     entry::ID,
     store::DocStore,
 };
@@ -102,6 +104,165 @@ async fn retain(spool: &mut Spool, attempt: &Attempt, entry: &Entry) -> Result<(
             bytes.as_slice(),
         )
         .await
+}
+
+async fn replica() -> Result<(Instance, AccountSession)> {
+    Instance::create_backend(
+        Box::new(Sqlite::in_memory().await?),
+        NewAccount::passwordless("client"),
+    )
+    .await
+}
+
+async fn decisions(instance: &Instance, tree: &ID) -> Result<HashMap<ID, VerificationStatus>> {
+    let engine = instance.require_local_engine()?;
+    let mut statuses = HashMap::new();
+    for entry in engine.get_tree(tree).await? {
+        statuses.insert(
+            entry.id(),
+            engine.get_verification_status(entry.id_ref()).await?,
+        );
+    }
+    Ok(statuses)
+}
+
+// Each pass has its own native engine, locks, caches and event sinks. Only the
+// fixture owner's explicitly supplied single-entry identity is in scope. This
+// serial exercise neither authorizes arbitrary lookups nor fences publication.
+async fn verify_attempt(
+    spool: &mut Spool,
+    attempt: &Attempt,
+    evidence: Option<(&Instance, &ID)>,
+) -> Result<HashMap<ID, VerificationStatus>> {
+    let (private, _) = replica().await?;
+    if let Some((local, root)) = evidence {
+        let engine = local.require_local_engine()?;
+        // Replaying demoted bytes alone could promote them in the fresh engine.
+        if engine.get_verification_status(root).await? == VerificationStatus::Verified {
+            private
+                .put_remote_entries(root, vec![engine.get(root).await?])
+                .await?;
+        }
+    }
+    private
+        .put_remote_entries(attempt.tree(), spool.entries(attempt).await?)
+        .await?;
+    decisions(&private, attempt.tree()).await
+}
+
+#[tokio::test]
+async fn join_transfer_private_verification_rechecks_delegated_proof() -> Result<()> {
+    use VerificationStatus::{Failed, Unverified, Verified};
+
+    let (local, user) = replica().await?;
+    let sync = Sync::new(local.clone()).await?;
+    let delegate = generate_keypair().0;
+    let identity = Database::create(&local, delegate.clone(), Doc::new()).await?;
+    let proof = identity.root_id();
+    let genesis = local.require_local_engine()?.get(proof).await?;
+    let (sender, _) = replica().await?;
+    sender
+        .put_remote_entries(proof, vec![genesis.clone()])
+        .await?;
+    let (target, valid) = delegated_target(&sender, &identity, delegate).await?;
+    let tree = target.root_id();
+    let engine = sender.require_local_engine()?;
+    let mut entries = engine.get_tree(tree).await?;
+    let invalid = engine.get(&valid).await?.sign(&generate_keypair().0)?;
+    let bad = invalid.id();
+    let mut ids: Vec<_> = entries.iter().map(Entry::id).collect();
+    ids.push(bad.clone());
+    let (send, mut hooks) = mpsc::unbounded_channel();
+    let watched = tree.clone();
+    local.register_global_write_callback(move |_, db| {
+        if db.root_id() == &watched {
+            send.send(()).unwrap();
+        }
+        async { Ok(()) }
+    });
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("private.sqlite");
+    let quota = 64 * 1024;
+    let mut spool = Spool::open(&path, quota).await?;
+    let a = spool.begin(&user, tree).await?;
+    let b = spool.begin(&user, tree).await?;
+    for entry in &entries {
+        retain(&mut spool, &a, entry).await?;
+        if entry.id_ref() != &valid {
+            retain(&mut spool, &b, entry).await?;
+        }
+    }
+    retain(&mut spool, &b, &invalid).await?;
+
+    // Ordinary admission on an independent receiver, never on the joining client.
+    let (ordinary, _) = replica().await?;
+    entries.push(invalid);
+    ordinary.put_remote_entries(tree, entries).await?;
+    let mut pending = decisions(&ordinary, tree).await?;
+    assert_eq!(pending[&valid], Unverified);
+    pending.remove(&bad);
+    assert_eq!(verify_attempt(&mut spool, &a, None).await?, pending);
+    assert_absent(&local, &user, &sync, tree, &ids).await?;
+
+    ordinary.put_remote_entries(proof, vec![genesis]).await?;
+    Database::open(&ordinary, tree).await?.verify().await?;
+    let settled = decisions(&ordinary, tree).await?;
+    assert_eq!(settled.len(), ids.len());
+    for id in &ids {
+        assert_eq!(settled[id], if id == &bad { Failed } else { Verified });
+    }
+    let evidence = Some((&local, proof));
+    let mut good = settled.clone();
+    good.remove(&bad);
+    let mut rejected = settled;
+    rejected.remove(&valid);
+    assert_eq!(verify_attempt(&mut spool, &a, evidence).await?, good);
+    assert_eq!(verify_attempt(&mut spool, &b, evidence).await?, rejected);
+    assert_absent(&local, &user, &sync, tree, &ids).await?;
+    assert!(hooks.try_recv().is_err());
+
+    drop(spool);
+    let mut spool = Spool::open(&path, quota).await?;
+    let a = spool.resume(&user, tree, a.id).await?.unwrap();
+    let b = spool.resume(&user, tree, b.id).await?.unwrap();
+    assert_eq!(verify_attempt(&mut spool, &a, None).await?, pending);
+    assert_eq!(
+        verify_attempt(&mut spool, &b, None).await?[&bad],
+        Unverified
+    );
+    assert_eq!(verify_attempt(&mut spool, &a, evidence).await?, good);
+    local.demote_to_unverified(proof, proof).await?;
+    local
+        .require_local_engine()?
+        .repair_verification(proof)
+        .await?;
+    assert_eq!(verify_attempt(&mut spool, &a, evidence).await?, pending);
+    assert_eq!(
+        local
+            .require_local_engine()?
+            .get_verification_status(proof)
+            .await?,
+        Unverified
+    );
+    assert_absent(&local, &user, &sync, tree, &ids).await?;
+    assert!(hooks.try_recv().is_err());
+
+    let handle = Database::from_parts(tree.clone(), local.downgrade(), local.backend().clone());
+    let (_watch, mut updates) = watch_frontier(&handle).await?;
+    let (_raw_watch, mut raw) = watch_frontier(&handle.allow_unverified()).await?;
+    assert_eq!(next_frontier(&mut updates).await, Snapshot::EMPTY);
+    assert_eq!(next_frontier(&mut raw).await, Snapshot::EMPTY);
+    identity.verify().await?;
+    assert_eq!(verify_attempt(&mut spool, &a, evidence).await?, good);
+    assert_absent(&local, &user, &sync, tree, &ids).await?;
+    tokio::select! {
+        _ = updates.recv() => panic!("private Verified update"),
+        _ = raw.recv() => panic!("private non-Failed update"),
+        _ = hooks.recv() => panic!("private write hook"),
+        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+    }
+    Ok(())
 }
 
 #[tokio::test]

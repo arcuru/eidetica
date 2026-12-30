@@ -18,6 +18,12 @@ pub(crate) struct Attempt {
     tree: ID,
 }
 
+impl Attempt {
+    pub(crate) fn tree(&self) -> &ID {
+        &self.tree
+    }
+}
+
 impl Spool {
     pub(crate) async fn open(path: &Path, quota: u32) -> Result<Self> {
         let options = SqliteConnectOptions::new()
@@ -83,6 +89,36 @@ impl Spool {
             .sql_context("read private block")
     }
 
+    // Restart restores bytes, never decisions. Check the retained mapping again
+    // before replaying this small fixture into a disposable verifier.
+    pub(crate) async fn entries(&mut self, attempt: &Attempt) -> Result<Vec<Entry>> {
+        let rows: Vec<(String, Vec<u8>)> =
+            sqlx::query_as("SELECT cid, body FROM blocks WHERE attempt = ?")
+                .bind(attempt.id)
+                .fetch_all(&mut self.db)
+                .await
+                .sql_context("read private attempt")?;
+        rows.into_iter()
+            .map(|(cid, body)| {
+                let entry = Self::decode(attempt, &body)?;
+                if entry.id_ref().to_string() != cid {
+                    return Err(std::io::Error::from(std::io::ErrorKind::InvalidData).into());
+                }
+                Ok(entry)
+            })
+            .collect()
+    }
+
+    fn decode(attempt: &Attempt, body: &[u8]) -> Result<Entry> {
+        let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+        let entry: Entry = serde_ipld_dagcbor::from_slice(body).map_err(|_| invalid())?;
+        entry.validate()?;
+        if !entry.in_tree(&attempt.tree) || entry.to_dagcbor()? != body {
+            return Err(invalid().into());
+        }
+        Ok(entry)
+    }
+
     /// Read one declared body. A short read leaves no durable prefix. Identity and
     /// encoding checks are not signature verification or permission to publish.
     pub(crate) async fn receive(
@@ -98,15 +134,10 @@ impl Spool {
         }
         let mut body = vec![0; len as usize];
         input.read_exact(&mut body)?;
-        let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidData);
         if ID::from_dagcbor_bytes(&body) != *cid {
-            return Err(invalid().into());
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidData).into());
         }
-        let entry: Entry = serde_ipld_dagcbor::from_slice(&body).map_err(|_| invalid())?;
-        entry.validate()?;
-        if !entry.in_tree(&attempt.tree) || entry.to_dagcbor()? != body {
-            return Err(invalid().into());
-        }
+        Self::decode(attempt, &body)?;
         if self.get(attempt, cid).await?.is_some() {
             return Ok(());
         }
