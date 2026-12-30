@@ -193,6 +193,12 @@ pub trait Backend: Send + Sync + std::fmt::Debug {
         crate::auth::SigKey::default()
     }
 
+    /// Explicit database identity, without resolving the current session fallback.
+    #[cfg(all(unix, feature = "service"))]
+    fn remote_bound_identity(&self) -> Option<crate::auth::SigKey> {
+        None
+    }
+
     /// The remote connection, if this is a remote backend. Returns `None` for
     /// local backends.
     #[cfg(all(unix, feature = "service"))]

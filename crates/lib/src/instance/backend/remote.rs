@@ -370,6 +370,10 @@ impl Backend for RemoteBackend {
         self.identity()
     }
 
+    fn remote_bound_identity(&self) -> Option<SigKey> {
+        self.identity.clone()
+    }
+
     fn remote_connection(&self) -> Option<RemoteConnection> {
         Some(self.conn.clone())
     }

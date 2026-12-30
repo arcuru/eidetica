@@ -159,6 +159,7 @@ mod tests {
             Notification::DatabaseWrite {
                 subscription_id, ..
             } => subscription_id,
+            Notification::LeaseChanged { .. } => panic!("expected a Snapshot notification"),
         };
         offer(&first, 1);
         assert_eq!(pop(), 1);
