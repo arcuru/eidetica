@@ -9,6 +9,27 @@ pub(crate) mod sorting;
 pub mod sql;
 mod verification;
 
+#[cfg(test)]
+mod capture_tests;
+
+/// Current target only, never a substitute for an adopted Identity cut.
+/// `None` means there is no nonempty Verified main frontier. Both complete
+/// sets share one observation and each must fit `max_tips` independently.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "internal Capture primitive pending bounded Settings evidence"
+    )
+)]
+pub(crate) trait CaptureFrontiers: crate::backend::BackendImpl {
+    async fn capture_frontiers(
+        &self,
+        tree: &crate::ID,
+        max_tips: usize,
+    ) -> crate::Result<Option<(crate::Snapshot, crate::Snapshot)>>;
+}
+
 pub use in_memory::InMemory;
 #[cfg(test)]
 pub(crate) use in_memory::ReadEvent;

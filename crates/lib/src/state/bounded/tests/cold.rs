@@ -7,7 +7,7 @@ use tokio::sync::watch;
 
 use super::*;
 use crate::{
-    backend::database::{Sqlite, sql::test_loads},
+    backend::database::{CaptureFrontiers, Sqlite, sql::test_loads},
     service::read_v1::{ReadClient, ReadError, ReadServer},
 };
 
@@ -120,6 +120,35 @@ async fn direct(count: usize, size: usize, possible_stop: Option<Stop>) -> TestR
         assert_eq!(settings.tips(), std::slice::from_ref(db.root_id()));
         (db.root_id().clone(), snapshot)
     };
+    {
+        let sql = Sqlite::open(&file).await?;
+        let expected = Some((snapshot.clone(), Snapshot::from([root.clone()])));
+        test_loads::take();
+        assert_eq!(sql.capture_frontiers(&root, 64).await?, expected);
+        let loads = test_loads::take();
+        eprintln!("cold frontiers: {loads:?}");
+        assert_eq!(loads.bodies, 0);
+
+        // Rebuild from the same fully Verified fixture outside the measured
+        // read. Per-entry InMemory puts repeatedly recompute all raw tips.
+        let memory = InMemory::new();
+        let entries = sql.get_tree(&root).await?;
+        {
+            let mut inner = memory.inner.write().unwrap();
+            for entry in entries {
+                inner
+                    .verification_status
+                    .insert(entry.id(), VerificationStatus::Verified);
+                inner.entries.insert(entry.id(), entry);
+            }
+        }
+        assert_eq!(memory.repair_verification(&root).await?.demoted, 0);
+        memory.start_read_trace();
+        assert_eq!(memory.capture_frontiers(&root, 64).await?, expected);
+        assert!(memory.take_read_trace().is_empty());
+        #[cfg(feature = "testing")]
+        assert_eq!(memory.main_history_read_counts(), (0, 0));
+    }
     compare_cold(&file, &root, &key, Some(snapshot), possible_stop).await
 }
 
