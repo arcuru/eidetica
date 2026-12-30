@@ -134,6 +134,9 @@ pub use crdt_table::{CrdtTable, LwwTable};
 mod structured;
 pub use structured::StructuredStore;
 
+mod list_store;
+pub use list_store::ListStore;
+
 mod docstore;
 pub use docstore::{DocStore, DocStoreDelegate, DocStoreInit};
 

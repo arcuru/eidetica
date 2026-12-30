@@ -68,6 +68,39 @@ For application payloads implement `store::schema::RowSchema` with a stable `SCH
 
 The Type checks these two IDs in each contribution's historical config before decoding. Change the corresponding ID for an incompatible change. When initializing a `PasswordStore`, pass the inner table's `default_config()` as the wrapped config. The native contribution is a canonical DAG-CBOR map, not a collection of individually encoded rows. Even a single lookup or update can cost **O(total state)** plus history validation. The existing Table's bounded reads and DocStore's JSON codec are unchanged.
 
+## Replacing and editing a list
+
+Use `ListStore` for one native `List` under a new Store name. It is a built-in `StructuredStore<ListDelta>` and needs no wrapper Doc or application merge code.
+`replace` assigns the entire list, even when it is shorter or empty. `edit` applies a sparse patch: send only the positions you want to change, using `Value::Deleted` to remove an element. Sending a full snapshot as an edit also writes every unchanged position.
+
+```rust,no_run
+use eidetica::{Database, Result, Store, crdt::doc::List, store::ListStore};
+
+# async fn example(db: Database) -> Result<()> {
+let tx = db.new_transaction().await?;
+let items = ListStore::open(&tx, "items").await?;
+let mut initial = List::new();
+initial.push("a");
+initial.push("b");
+let second = initial.iter_with_positions().nth(1).unwrap().0.clone();
+items.replace(initial).await?;
+
+let mut patch = List::new();
+patch.insert_at_position(second, "B");
+items.edit(patch).await?;
+assert_eq!(items.list().await?.unwrap().get(1).unwrap().as_text(), Some("B"));
+tx.commit().await?;
+# Ok(()) }
+```
+
+`list()` returns `None` before the first contribution. After `replace(List::new())` it returns `Some` with an empty list. An empty edit does not clear anything.
+
+Concurrent operations follow Store height, then Entry ID, not arrival order. If one peer clears `[a, b]` and another edits just `b` to `B`, the result is `[B]` when the edit sorts last and `[]` when the clear sorts last.
+
+The Type `liststore:v0.1` ignores config. Its canonical DAG-CBOR values are `{"Replace": list}` or `{"Edit": [patch, ...]}` with native position/value pairs, including tombstones. Edits before the first replacement retain their sequence because regrouping nested values can change their meaning. A replacement discards that prefix and absorbs following edits in order.
+
+This Type does not add a replacement flag to `DocStore` or convert existing values. Lists inside `docstore:v0` still merge positionally. Use a separate name and ensure readers support the new Type before writing it.
+
 ## A contribution keeps the Type its writer saw
 
 The Type string is the only version discriminator. A contribution is the Type's native value, with no tag, schema name, or other common framing.
