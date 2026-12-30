@@ -21,4 +21,5 @@ These chapters explain implementation choices and tradeoffs. For runnable exampl
 
 ### Proposed
 
+- [Local Service and Peer Sync](local_service.md) — keeping local Transactions responsive while another device joins and catches up
 - [A Frozen Origin for a Named Store](store_inheritance.md) — application overlays and the verification requirements for native inheritance

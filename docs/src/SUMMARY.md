@@ -55,6 +55,7 @@
 - [Overview](design/index.md)
   - [Authentication](design/authentication.md)
   - [Synchronization](design/synchronization.md)
+  - [Local Service and Peer Sync](design/local_service.md)
   - [Verification Model](design/verification.md)
   - [Settings Storage](design/settings_storage.md)
   - [Subtree Index](design/subtree_index.md)
