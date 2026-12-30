@@ -6,9 +6,8 @@
 //!
 //! It is obtained via [`AccountSession::admin`](crate::account::AccountSession::admin), which only
 //! constructs it when the account actually holds instance-admin. Because the
-//! permission is checked at construction, the operations here perform no
-//! further check of their own, and the privilege boundary is explicit at the
-//! call site:
+//! permission can change after construction, operations check it again before
+//! use:
 //!
 //! ```ignore
 //! let admin = account.admin().await?;          // Err if not an instance admin
@@ -19,12 +18,14 @@
 //! registration/listing use instance-admin-gated RPC on connected instances;
 //! passwords and plaintext signing keys remain client-side.
 
+use serde::Serialize;
+
 use super::{
-    Account, AccountError, AccountSigner, Identity, local_logins, session::AccountSession,
-    system_databases,
+    Account, AccountError, AccountSigner, AccountStatus, Identity, local_logins,
+    session::AccountSession, system_databases,
 };
 use crate::{
-    Database, NewAccount, Result,
+    Database, NewAccount, Result, Transaction,
     auth::{
         AuthKey, AuthSettings, Permission,
         crypto::{PrivateKey, PublicKey},
@@ -34,8 +35,55 @@ use crate::{
     entry::ID,
 };
 
+enum RoleTarget<'a> {
+    Key(&'a PublicKey),
+    Login(&'a str),
+}
+
 const ACCOUNT_REFERENCES: &str = "accounts";
 const APP_ADMIN: Permission = Permission::Admin(20);
+
+/// Non-secret metadata from one installation-local login record.
+#[derive(Debug, Serialize)]
+pub struct LoginSummary {
+    /// Installation-local login ID.
+    pub login_id: String,
+    /// Login name.
+    pub username: String,
+    /// Whether the login is available for authentication.
+    pub status: AccountStatus,
+    /// Root ID of the Account that this login opens.
+    pub account_id: ID,
+    /// Public login anchor key.
+    pub login_key: PublicKey,
+}
+
+/// Registered logins and active direct instance-admin grants, excluding the device key.
+/// Admin key lists can include keys without a login or grants on only one system tree.
+#[derive(Debug, Serialize)]
+pub struct LoginInventory {
+    /// Login records sorted by username.
+    pub logins: Vec<LoginSummary>,
+    /// Sorted public key IDs with active Admin on `_users`.
+    pub users_admins: Vec<String>,
+    /// Sorted public key IDs with active Admin on `_databases`.
+    pub databases_admins: Vec<String>,
+}
+
+fn active_admin(key: &AuthKey) -> bool {
+    key.is_active() && matches!(key.permissions(), Permission::Admin(_))
+}
+
+fn admin_ids(auth: &AuthSettings, device_id: &PublicKey) -> Result<Vec<String>> {
+    let device_id = device_id.to_string();
+    let mut ids: Vec<_> = auth
+        .get_all_keys()?
+        .into_iter()
+        .filter_map(|(id, key)| (id != device_id && active_admin(&key)).then_some(id))
+        .collect();
+    ids.sort_unstable();
+    Ok(ids)
+}
 
 /// Instance-admin capability view over an [`AccountSession`] session.
 ///
@@ -76,6 +124,7 @@ impl<'a> InstanceAdmin<'a> {
     ///
     /// [`Instance::login_account`]: crate::Instance::login_account
     pub async fn create_account(&self, new_account: NewAccount) -> Result<String> {
+        self.require_admin().await?;
         let instance = self.user.instance();
         let signing_key = self.user.default_signing_key()?;
         let users_db = instance.users_db_for_session(&signing_key).await?;
@@ -101,6 +150,7 @@ impl<'a> InstanceAdmin<'a> {
         key: PrivateKey,
         login: NewAccount,
     ) -> Result<String> {
+        self.require_admin().await?;
         let instance = self.user.instance();
         let signer = AccountSigner::new(account_id.clone(), key.clone());
         let account = signer.open_account(instance).await?;
@@ -189,6 +239,7 @@ impl<'a> InstanceAdmin<'a> {
             },
         })?;
         auth.add_key(&app_key.public_key(), AuthKey::active(None, APP_ADMIN))?;
+        let _admission = self.user.instance().admit_account_creation().await?;
         let account = Account::create(self.user.instance(), signer, alias, auth).await?;
         let id = account.id();
 
@@ -222,6 +273,7 @@ impl<'a> InstanceAdmin<'a> {
     /// Reads native local login names. Connected requests require instance-admin
     /// on the daemon's `_users` Auth and return no credential records.
     pub async fn list_accounts(&self) -> Result<Vec<String>> {
+        self.require_admin().await?;
         let signing_key = self.user.default_signing_key()?;
         let users_db = self
             .user
@@ -242,6 +294,12 @@ impl<'a> InstanceAdmin<'a> {
     /// Idempotent: re-granting an existing admin re-asserts the same
     /// `Admin(0)` entry.
     pub async fn grant_instance_admin(&self, new_admin: &PublicKey) -> Result<()> {
+        if self.user.instance().backend().local_engine().is_some() {
+            return self
+                .change_local_admin(RoleTarget::Key(new_admin), true)
+                .await;
+        }
+        self.require_admin().await?;
         let users_db = self
             .admin_keyed_system_db(self.user.instance().users_db_id())
             .await?;
@@ -249,6 +307,180 @@ impl<'a> InstanceAdmin<'a> {
             .admin_keyed_system_db(self.user.instance().databases_db_id())
             .await?;
         system_databases::grant_admin_on_system_dbs(&users_db, &databases_db, new_admin).await
+    }
+
+    // Access-time verification can take the tree lock itself. Run it before
+    // taking either lock, then pin fresh verified cuts under both locks.
+    async fn maintenance_transactions(
+        &self,
+    ) -> Result<[(Transaction, tokio::sync::OwnedMutexGuard<()>); 2]> {
+        let instance = self.user.instance();
+        let backend = instance.require_local_engine()?;
+        let users = self.admin_keyed_system_db(instance.users_db_id()).await?;
+        let databases = self
+            .admin_keyed_system_db(instance.databases_db_id())
+            .await?;
+        users.snapshot().await?;
+        databases.snapshot().await?;
+        let users_guard = instance.tree_lock(users.root_id()).lock_owned().await;
+        let databases_guard = instance.tree_lock(databases.root_id()).lock_owned().await;
+        let users_tx = users
+            .new_transaction_at(&backend.verified_snapshot(users.root_id()).await?)
+            .await?;
+        let databases_tx = databases
+            .new_transaction_at(&backend.verified_snapshot(databases.root_id()).await?)
+            .await?;
+        Ok([(users_tx, users_guard), (databases_tx, databases_guard)])
+    }
+
+    /// List non-secret login metadata and the active direct grants on both system trees.
+    /// Requires a local engine; this is not a daemon RPC.
+    pub async fn login_inventory(&self) -> Result<LoginInventory> {
+        let instance = self.user.instance();
+        let [(users, _users), (databases, _databases)] = self.maintenance_transactions().await?;
+        let auth = users.get_settings()?.auth_snapshot().await?;
+        if !auth
+            .get_key_by_pubkey(&self.user.default_signing_key()?.public_key())
+            .is_ok_and(|key| active_admin(&key))
+        {
+            return Err(AccountError::InsufficientPermissions.into());
+        }
+        let mut logins: Vec<_> = local_logins::records(instance)
+            .await?
+            .into_iter()
+            .map(|(login_id, info)| LoginSummary {
+                login_id,
+                username: info.username,
+                status: info.status,
+                account_id: info.account_id,
+                login_key: info.credentials.root_key_id,
+            })
+            .collect();
+        logins.sort_unstable_by(|a, b| a.username.cmp(&b.username));
+        Ok(LoginInventory {
+            logins,
+            users_admins: admin_ids(&auth, &instance.id())?,
+            databases_admins: admin_ids(
+                &databases.get_settings()?.auth_snapshot().await?,
+                &instance.id(),
+            )?,
+        })
+    }
+
+    /// Grant Admin on both system trees to an active local login (embedded only).
+    /// Names sharing a signing key are refused; use independently keyed logins.
+    /// The two trees commit separately: inspect inventory and retry on partial failure.
+    pub async fn grant_login_admin(&self, username: &str) -> Result<()> {
+        self.change_local_admin(RoleTarget::Login(username), true)
+            .await
+    }
+
+    /// Revoke a local login's direct instance-admin grants without changing the login
+    /// or its Account (embedded only). Sign in as a distinct active login with Admin
+    /// on both system trees before demoting the old admin. The device does not count.
+    ///
+    /// The trees commit separately, `_databases` first. If interrupted, inspect
+    /// inventory and retry as the replacement; already removed grants are skipped.
+    pub async fn revoke_login_admin(&self, username: &str) -> Result<()> {
+        self.change_local_admin(RoleTarget::Login(username), false)
+            .await
+    }
+
+    async fn change_local_admin(&self, target: RoleTarget<'_>, grant: bool) -> Result<()> {
+        let instance = self.user.instance();
+        // Keep _users locked through the registry commit: two admins cannot
+        // both pass the check and demote each other in supported operations.
+        let [(users, users_guard), (databases, databases_guard)] =
+            self.maintenance_transactions().await?;
+        super::rotation::require_idle(instance).await?;
+        let actor = self.user.default_signing_key()?.public_key();
+        for tx in [&users, &databases] {
+            let auth = tx.get_settings()?.auth_snapshot().await?;
+            if !auth
+                .get_key_by_pubkey(&actor)
+                .is_ok_and(|key| active_admin(&key))
+            {
+                return Err(AccountError::InsufficientPermissions.into());
+            }
+        }
+
+        let target = match target {
+            RoleTarget::Key(key) => key.clone(),
+            RoleTarget::Login(username) => {
+                let records = local_logins::records(instance).await?;
+                let key = if grant {
+                    local_logins::lookup(instance, username)
+                        .await?
+                        .1
+                        .credentials
+                        .root_key_id
+                } else {
+                    records
+                        .iter()
+                        .find(|(_, info)| info.username == username)
+                        .ok_or_else(|| AccountError::AccountNotFound {
+                            username: username.to_owned(),
+                        })?
+                        .1
+                        .credentials
+                        .root_key_id
+                        .clone()
+                };
+                if !grant
+                    && (actor == key
+                        || actor == instance.id()
+                        || !records.iter().any(|(id, info)| {
+                            id == self.user.login_id()
+                                && info.status == AccountStatus::Active
+                                && info.credentials.root_key_id == actor
+                        }))
+                {
+                    return Err(AccountError::ReplacementAdminRequired.into());
+                }
+                if records.iter().any(|(_, info)| {
+                    info.username != username && info.credentials.root_key_id == key
+                }) {
+                    return Err(AccountError::SharedLoginRoleKey.into());
+                }
+                if key == instance.id() {
+                    return Err(AccountError::DeviceLoginRoleKey.into());
+                }
+                key
+            }
+        };
+
+        for (tx, guard) in [(databases, databases_guard), (users, users_guard)] {
+            let settings = tx.get_settings()?;
+            let current = settings.auth_snapshot().await?.get_key_by_pubkey(&target);
+            if grant {
+                if current.is_ok_and(|key| {
+                    key.is_active()
+                        && key.name() == Some("admin")
+                        && *key.permissions() == Permission::Admin(0)
+                }) {
+                    continue;
+                }
+                settings
+                    .set_auth_key(
+                        &target,
+                        AuthKey::active(Some("admin"), Permission::Admin(0)),
+                    )
+                    .await?;
+            } else if current.is_ok_and(|key| active_admin(&key)) {
+                settings.revoke_auth_key(&target).await?;
+            } else {
+                continue;
+            }
+            tx.commit_under_tree_lock(guard).await?;
+        }
+        Ok(())
+    }
+
+    async fn require_admin(&self) -> Result<()> {
+        if !self.user.is_admin().await? {
+            return Err(AccountError::InsufficientPermissions.into());
+        }
+        Ok(())
     }
 
     /// Open a system database keyed by this admin's default signing key.
@@ -265,5 +497,89 @@ impl<'a> InstanceAdmin<'a> {
             .instance()
             .open_system_db_for_session(root_id, &signing_key)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        Instance, NewAccount, Result,
+        backend::{VerificationStatus, database::InMemory},
+    };
+    use tokio::time::{Duration, timeout};
+
+    #[tokio::test]
+    async fn maintenance_transactions_verify_before_locking() -> Result<()> {
+        let (instance, first) =
+            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("first"))
+                .await?;
+        let admin = first.admin().await?;
+        admin
+            .create_account(NewAccount::passwordless("second"))
+            .await?;
+        let backend = instance.require_local_engine()?;
+        let users = instance.users_db_id();
+        let databases = instance.databases_db_id();
+        let limit = Duration::from_secs(10);
+        for tree in [users, databases] {
+            let tip = backend.snapshot(tree).await?.tips()[0].clone();
+            backend
+                .update_verification_status(&tip, VerificationStatus::Unverified)
+                .await?;
+            timeout(limit, admin.login_inventory()).await.unwrap()?;
+            assert_eq!(
+                backend.get_verification_status(&tip).await?,
+                VerificationStatus::Verified
+            );
+        }
+        let tip = backend.snapshot(databases).await?.tips()[0].clone();
+        backend
+            .update_verification_status(&tip, VerificationStatus::Unverified)
+            .await?;
+        timeout(limit, admin.grant_login_admin("second"))
+            .await
+            .unwrap()?;
+        let before = (
+            backend.snapshot(users).await?,
+            backend.snapshot(databases).await?,
+        );
+        admin.grant_login_admin("second").await?;
+        assert_eq!(
+            before,
+            (
+                backend.snapshot(users).await?,
+                backend.snapshot(databases).await?
+            )
+        );
+        backend
+            .update_verification_status(&before.0.tips()[0], VerificationStatus::Unverified)
+            .await?;
+        timeout(limit, admin.revoke_login_admin("second"))
+            .await
+            .unwrap()?;
+        admin.grant_login_admin("second").await?;
+        let second = instance.login_account("second", "").await?;
+        let other = second.admin().await?;
+        // Force the first caller to hold _users while waiting on _databases.
+        // The second must wait, then recheck its now-revoked authority.
+        tokio::task::yield_now().await;
+        let blocked = instance.tree_lock(databases).lock_owned().await;
+        let mut a = std::pin::pin!(admin.revoke_login_admin("second"));
+        let mut b = std::pin::pin!(other.revoke_login_admin("first"));
+        assert!(futures_util::poll!(&mut a).is_pending());
+        assert!(instance.tree_lock(users).try_lock().is_err());
+        assert!(futures_util::poll!(&mut b).is_pending());
+        drop(blocked);
+        let (winner, loser) = timeout(limit, async { tokio::join!(a, b) }).await.unwrap();
+        winner?;
+        assert!(loser.is_err());
+        assert!(second.admin().await.is_err());
+        let inventory = admin.login_inventory().await?;
+        assert_eq!(
+            inventory.users_admins,
+            vec![first.get_default_key()?.to_string()]
+        );
+        assert_eq!(inventory.databases_admins, inventory.users_admins);
+        Ok(())
     }
 }

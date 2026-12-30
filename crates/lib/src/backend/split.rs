@@ -15,9 +15,9 @@ use async_trait::async_trait;
 use crate::{
     Result,
     backend::{
-        BackendImpl, InstanceMetadata, InstanceSecrets, Reachability, RecordMutations, RecordPage,
-        RecordRange, RecordView, StagingToken, StoreStateLifecycle, StoreStateRequest,
-        VerificationRepair, VerificationStatus, errors::BackendError,
+        BackendImpl, InstanceMetadata, InstanceSecrets, LocalAccountRecordUpdate, Reachability,
+        RecordMutations, RecordPage, RecordRange, RecordView, StagingToken, StoreStateLifecycle,
+        StoreStateRequest, VerificationRepair, VerificationStatus, errors::BackendError,
     },
     entry::{Entry, ID},
     snapshot::Snapshot,
@@ -273,6 +273,15 @@ impl BackendImpl for SplitBackend {
 
     async fn local_account_names(&self) -> Result<Vec<String>> {
         self.primary.local_account_names().await
+    }
+
+    async fn compare_exchange_local_account_records(
+        &self,
+        updates: [LocalAccountRecordUpdate<'_>; 2],
+    ) -> Result<bool> {
+        self.primary
+            .compare_exchange_local_account_records(updates)
+            .await
     }
 
     async fn resolve_store_state(&self, request: &StoreStateRequest) -> Result<Option<RecordView>> {

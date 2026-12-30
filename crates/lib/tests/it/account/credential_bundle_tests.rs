@@ -1,5 +1,81 @@
 use eidetica::{ID, account::CredentialBundle, auth::crypto::generate_keypair};
 
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_change_login_password_preserves_tracked_signer_after_restart() -> eidetica::Result<()>
+{
+    use eidetica::{Instance, NewAccount, backend::database::InMemory, crdt::Doc};
+
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("instance.json");
+    let (instance, mut login) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::with_password("owner", "old credential"),
+    )
+    .await?;
+    let account = login.account().id().clone();
+    let login_id = login.login_id().to_owned();
+    let root_signer = login.get_default_key()?;
+    let app_signer = login.add_private_key(Some("app signer")).await?;
+    let app = login.create_database(Doc::new(), &app_signer).await?;
+    let app_id = app.root_id().clone();
+    login.set_reference("agents", "example", &app_id).await?;
+
+    assert!(
+        instance
+            .change_login_password("owner", "wrong credential", "new credential")
+            .await
+            .is_err()
+    );
+    assert!(
+        instance
+            .login_account("owner", "new credential")
+            .await
+            .is_err()
+    );
+    instance
+        .change_login_password("owner", "old credential", "new credential")
+        .await?;
+    assert!(
+        instance
+            .login_account("owner", "old credential")
+            .await
+            .is_err()
+    );
+    assert!(login.add_private_key(Some("stale session")).await.is_err());
+    assert_eq!(
+        login
+            .open_reference("agents", "example")
+            .await?
+            .map(|db| db.root_id().clone()),
+        Some(app_id.clone())
+    );
+    instance.snapshot_to_path(&path)?;
+    drop((login, app, instance));
+
+    let backend = InMemory::try_load_from_file(&path).await?.unwrap();
+    let restarted = Instance::open_backend(Box::new(backend)).await?;
+    assert!(
+        restarted
+            .login_account("owner", "old credential")
+            .await
+            .is_err()
+    );
+    let login = restarted.login_account("owner", "new credential").await?;
+    assert_eq!(login.login_id(), login_id);
+    assert_eq!(login.account().id(), &account);
+    assert_eq!(login.get_default_key()?, root_signer);
+    assert_eq!(login.get_signing_key(&app_signer)?.public_key(), app_signer);
+    assert_eq!(
+        login
+            .open_reference("agents", "example")
+            .await?
+            .map(|db| db.root_id().clone()),
+        Some(app_id)
+    );
+    Ok(())
+}
+
 #[test]
 fn test_credential_bundle_explicit_scope_and_client_unlock() {
     let account = ID::from_bytes("personal-account");

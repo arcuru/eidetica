@@ -1,3 +1,4 @@
+pub mod account;
 pub mod daemon;
 pub mod db;
 pub mod health;

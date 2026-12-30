@@ -16,7 +16,7 @@ pub(crate) struct LocalAccountState {
     pub identities: BTreeMap<String, super::TrackedIdentity>,
 }
 
-fn record_name(login_id: &str) -> String {
+pub(super) fn record_name(login_id: &str) -> String {
     format!("account-state:{login_id}")
 }
 

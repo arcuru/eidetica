@@ -257,7 +257,9 @@ async fn connect_postgres(
 
 /// The designated application cache directory, created if needed. Never
 /// chmod/chown supplied directories or clean the shared platform cache root.
-async fn cache_dir(config: &BackendConfig) -> Result<PathBuf, Box<dyn std::error::Error>> {
+pub(crate) async fn cache_dir(
+    config: &BackendConfig,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let cache_dir = config
         .cache_dir
         .clone()
