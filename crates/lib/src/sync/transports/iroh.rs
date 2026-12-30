@@ -33,11 +33,13 @@ use crate::{
         error::{SyncError, TimeoutPhase},
         handler::SyncHandler,
         peer_types::Address,
-        protocol::{RequestContext, SyncRequest, SyncResponse},
+        protocol::{HistoryRequest, RequestContext, SyncRequest, SyncResponse},
+        transport::history,
     },
 };
 
 const SYNC_ALPN: &[u8] = b"eidetica/v0";
+const HISTORY_ALPN: &[u8] = b"eidetica/main-history/1";
 
 /// Maximum time spent establishing a connection to a peer.
 ///
@@ -603,7 +605,7 @@ impl IrohTransport {
             builder = builder.secret_key(secret_key.clone());
         }
 
-        Ok(builder.alpns(vec![SYNC_ALPN.to_vec()]))
+        Ok(builder.alpns(vec![SYNC_ALPN.to_vec(), HISTORY_ALPN.to_vec()]))
     }
 
     /// Initialize the Iroh endpoint if not already done.
@@ -678,6 +680,8 @@ impl IrohTransport {
         let _ = ready_tx.send(());
 
         // Accept incoming connections
+        let handshakes = Arc::new(tokio::sync::Semaphore::new(64));
+        let history_slots = Arc::new(tokio::sync::Semaphore::new(4));
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -689,10 +693,20 @@ impl IrohTransport {
                     connection_result = endpoint.accept() => {
                         match connection_result {
                             Some(connecting) => {
+                                let Ok(handshake) = handshakes.clone().try_acquire_owned() else { continue };
                                 let handler_clone = handler.clone();
+                                let slots = history_slots.clone();
                                 tokio::spawn(async move {
-                                    if let Ok(conn) = connecting.await {
-                                        Self::handle_connection(conn, handler_clone).await;
+                                    if let Ok(Ok(conn)) = timeout(CONNECT_TIMEOUT, connecting).await {
+                                        drop(handshake);
+                                        match conn.alpn() {
+                                            HISTORY_ALPN => {
+                                                let Ok(_permit) = slots.try_acquire() else { return };
+                                                let _ = timeout(REQUEST_TIMEOUT, Self::serve_history(&conn, handler_clone.as_ref())).await;
+                                            }
+                                            SYNC_ALPN => Self::handle_connection(conn, handler_clone).await,
+                                            _ => (),
+                                        }
                                     }
                                 });
                             }
@@ -706,6 +720,80 @@ impl IrohTransport {
         });
 
         Ok(())
+    }
+
+    async fn serve_history(conn: &Connection, handler: &dyn SyncHandler) -> Result<()> {
+        let (mut out, mut input) = conn
+            .accept_bi()
+            .await
+            .map_err(|e| SyncError::Network(e.to_string()))?;
+        let stopped = out.stopped();
+        tokio::select! {
+            _ = stopped => return Err(SyncError::Network("history cancelled".into()).into()),
+            result = history::serve(&mut input, &mut out, handler) => result?,
+        }
+        // Keep the connection alive until QUIC acknowledges the final frame and FIN.
+        let _ = out.stopped().await;
+        Ok(())
+    }
+
+    /// Read current main History from an explicit Iroh ticket, without joining.
+    /// Blocks are provisional until the returned cut and clean end. Discard all
+    /// output on failure. This checks identity and closure, not replica admission.
+    pub async fn read_main_history(
+        &self,
+        address: &Address,
+        request: &HistoryRequest,
+        sink: impl AsyncFnMut(&crate::Snapshot, &crate::ID, Vec<u8>) -> Result<()>,
+    ) -> Result<crate::Snapshot> {
+        let conn = self.connect(address, HISTORY_ALPN).await?;
+        timeout(REQUEST_TIMEOUT, async {
+            let (mut out, mut input) = conn
+                .open_bi()
+                .await
+                .map_err(|e| SyncError::Network(e.to_string()))?;
+            history::send_request(&mut out, request).await?;
+            history::receive(&mut input, request, sink).await
+        })
+        .await
+        .map_err(|_| SyncError::Timeout {
+            address: address.address.clone(),
+            phase: TimeoutPhase::Request,
+            elapsed: REQUEST_TIMEOUT,
+        })?
+    }
+
+    async fn connect(&self, address: &Address, alpn: &[u8]) -> Result<Connection> {
+        if !self.can_handle_address(address) {
+            return Err(SyncError::UnsupportedTransport {
+                transport_type: address.transport_type.clone(),
+            }
+            .into());
+        }
+        let ticket = <EndpointTicket as Ticket>::decode_string(&address.address).map_err(|e| {
+            SyncError::SerializationError(format!(
+                "Failed to parse EndpointTicket '{}': {e}",
+                address.address
+            ))
+        })?;
+        let endpoint = self.ensure_endpoint().await?;
+        timeout(
+            CONNECT_TIMEOUT,
+            endpoint.connect(ticket.endpoint_addr().clone(), alpn),
+        )
+        .await
+        .map_err(|_| SyncError::Timeout {
+            address: address.address.clone(),
+            phase: TimeoutPhase::Connect,
+            elapsed: CONNECT_TIMEOUT,
+        })?
+        .map_err(|e| {
+            SyncError::ConnectionFailed {
+                address: address.address.clone(),
+                reason: e.to_string(),
+            }
+            .into()
+        })
     }
 
     /// Handle an incoming connection.
@@ -837,38 +925,7 @@ impl SyncTransport for IrohTransport {
     }
 
     async fn send_request(&self, address: &Address, request: &SyncRequest) -> Result<SyncResponse> {
-        if !self.can_handle_address(address) {
-            return Err(SyncError::UnsupportedTransport {
-                transport_type: address.transport_type.clone(),
-            }
-            .into());
-        }
-
-        // Ensure we have an endpoint (lazy initialization)
-        let endpoint = self.ensure_endpoint().await?;
-
-        // Deserialize the EndpointTicket address
-        let endpoint_ticket =
-            <EndpointTicket as Ticket>::decode_string(&address.address).map_err(|e| {
-                SyncError::SerializationError(format!(
-                    "Failed to parse EndpointTicket '{}': {e}",
-                    address.address
-                ))
-            })?;
-        let endpoint_addr = endpoint_ticket.endpoint_addr().clone();
-
-        // Connect to the peer, bounding how long an unreachable one can cost.
-        let conn = timeout(CONNECT_TIMEOUT, endpoint.connect(endpoint_addr, SYNC_ALPN))
-            .await
-            .map_err(|_| SyncError::Timeout {
-                address: address.address.clone(),
-                phase: TimeoutPhase::Connect,
-                elapsed: CONNECT_TIMEOUT,
-            })?
-            .map_err(|e| SyncError::ConnectionFailed {
-                address: address.address.clone(),
-                reason: e.to_string(),
-            })?;
+        let conn = self.connect(address, SYNC_ALPN).await?;
 
         // Serialize the request before starting the exchange clock.
         let request_bytes = JsonHandler::serialize_request(request)?;
@@ -928,12 +985,131 @@ impl SyncTransport for IrohTransport {
 mod tests {
     use super::*;
 
+    struct StalledHistory {
+        cancelled: tokio::sync::Notify,
+        root: crate::Entry,
+    }
+
+    #[async_trait]
+    impl SyncHandler for StalledHistory {
+        async fn handle_request(&self, _: &SyncRequest, _: &RequestContext) -> SyncResponse {
+            panic!("History must never fall back to legacy sync")
+        }
+
+        async fn handle_history(
+            &self,
+            _: &HistoryRequest,
+            sink: crate::sync::handler::HistorySink,
+        ) -> Result<crate::Snapshot> {
+            struct Cancelled<'a>(&'a tokio::sync::Notify);
+            impl Drop for Cancelled<'_> {
+                fn drop(&mut self) {
+                    self.0.notify_one();
+                }
+            }
+            let _guard = Cancelled(&self.cancelled);
+            let root = &self.root;
+            sink.block(
+                &crate::Snapshot::from([root.id()]),
+                root.id_ref(),
+                root.canonical_bytes()?,
+            )
+            .await?;
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_history_iroh_requires_capability_and_cancels_both_ends() -> Result<()> {
+        use crate::{Entry, auth::crypto::PrivateKey};
+        let local = || IrohTransport::builder().loopback_for_tests(0).build();
+        let server = local()?;
+        let reader = local()?;
+        let handler = Arc::new(StalledHistory {
+            cancelled: tokio::sync::Notify::new(),
+            root: Entry::root_builder().build()?,
+        });
+        server.start_server(handler.clone()).await?;
+        let address = Address {
+            transport_type: "iroh".into(),
+            address: server.get_server_address()?,
+        };
+        let key = PrivateKey::generate();
+        let tree = handler.root.id();
+        let proof = HistoryRequest::sign(&key, &key.public_key(), &tree, 1)?;
+        let endpoint = server.ensure_endpoint().await?;
+        endpoint.set_alpns(vec![SYNC_ALPN.to_vec()]);
+        let unsupported = reader
+            .read_main_history(&address, &proof, async |_, _, _| panic!("unsupported"))
+            .await;
+        assert!(
+            matches!(unsupported, Err(crate::Error::Sync(e)) if matches!(*e, SyncError::ConnectionFailed { .. }))
+        );
+        endpoint.set_alpns(vec![SYNC_ALPN.to_vec(), HISTORY_ALPN.to_vec()]);
+
+        // Drop while the local consumer is stalled. The remote producer must
+        // be dropped even though it never attempts another write.
+        let reached = tokio::sync::Notify::new();
+        tokio::select! {
+            r = reader.read_main_history(&address, &proof, async |_,_,_| {
+                reached.notify_one();
+                std::future::pending().await
+            }) => panic!("unexpected end: {r:?}"),
+            r = timeout(Duration::from_secs(5), reached.notified()) => r.unwrap(),
+        }
+        timeout(Duration::from_secs(5), handler.cancelled.notified())
+            .await
+            .unwrap();
+
+        // Advance only after actual QUIC delivery. Neither a stalled consumer
+        // nor an idle producer may outlive the exchange deadline.
+        let read = reader.read_main_history(&address, &proof, async |_, _, _| {
+            reached.notify_one();
+            std::future::pending().await
+        });
+        tokio::pin!(read);
+        tokio::select! {
+            r = &mut read => panic!("unexpected end: {r:?}"),
+            r = timeout(Duration::from_secs(5), reached.notified()) => r.unwrap(),
+        }
+        tokio::time::pause();
+        tokio::time::advance(REQUEST_TIMEOUT + Duration::from_secs(1)).await;
+        tokio::time::resume();
+        // The reader is still pinned: server cancellation is independent.
+        timeout(Duration::from_secs(5), handler.cancelled.notified())
+            .await
+            .unwrap();
+        assert!(matches!(read.await, Err(crate::Error::Sync(e)) if e.is_timeout()));
+
+        // A server shutdown after a valid root is not a clean terminal.
+        let read = reader.read_main_history(&address, &proof, async |_, _, _| {
+            reached.notify_one();
+            Ok(())
+        });
+        let shutdown = async {
+            timeout(Duration::from_secs(5), reached.notified())
+                .await
+                .unwrap();
+            server.stop_server().await
+        };
+        let (result, stopped) = tokio::join!(read, shutdown);
+        stopped?;
+        assert!(result.is_err());
+        timeout(Duration::from_secs(5), handler.cancelled.notified())
+            .await
+            .unwrap();
+        Ok(())
+    }
+
     // Iroh exposes these settings through Builder's Debug, but has no getters.
     // Inspect only configuration markers, without binding or printing key material.
     fn assert_endpoint_portmapper(transport: &IrohTransport, expected: PortmapperConfig) {
         let config = format!("{:?}", transport.endpoint_builder().unwrap());
         assert!(config.contains(&format!("portmapper_config: {expected:?}")));
-        assert!(config.contains(&format!("alpn_protocols: {:?}", vec![SYNC_ALPN.to_vec()])));
+        assert!(config.contains(&format!(
+            "alpn_protocols: {:?}",
+            vec![SYNC_ALPN.to_vec(), HISTORY_ALPN.to_vec()]
+        )));
     }
 
     #[tokio::test]

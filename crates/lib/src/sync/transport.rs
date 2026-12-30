@@ -1,5 +1,7 @@
 //! Network transport management for the sync system.
 
+pub(super) mod history;
+
 use std::sync::Arc;
 use tokio::sync::oneshot;
 use tracing::info;
@@ -16,6 +18,15 @@ use crate::{
     crdt::{Doc, doc::Value},
     entry::ID,
     store::DocStore,
+};
+
+/// Local admission only. Non-root entries are read twice, once during discovery.
+pub(super) const HISTORY_LIMITS: super::history::WalkLimits = super::history::WalkLimits {
+    reads: 32_768,
+    bytes: 128 * 1024 * 1024,
+    block_bytes: 8 * 1024 * 1024,
+    edges: 65_536,
+    index_ids: 16_384,
 };
 
 impl Sync {

@@ -19,26 +19,8 @@ use crate::{
     },
 };
 
-fn request(instance: &Instance, tree: &ID, signer: &PrivateKey) -> SyncTreeRequest {
-    SyncTreeRequest {
-        auth: Some(SyncRequestAuth::sign(
-            signer,
-            &instance.id(),
-            tree,
-            &Snapshot::EMPTY,
-            &[],
-            instance.clock().now_millis(),
-        )),
-        tree_id: tree.clone(),
-        our_tips: Snapshot::EMPTY,
-        peer_pubkey: None,
-        requesting_key: None,
-        requesting_key_name: None,
-        requested_permission: None,
-        metadata: None,
-        dependency_path: Vec::new(),
-        bounds: None,
-    }
+fn request(instance: &Instance, tree: &ID, signer: &PrivateKey) -> HistoryRequest {
+    HistoryRequest::sign(signer, &instance.id(), tree, instance.clock().now_millis()).unwrap()
 }
 
 async fn append(db: &Database, cut: &Snapshot, value: &str) -> Result<ID> {
@@ -75,6 +57,95 @@ async fn local_instance() -> Result<Instance> {
             .await?
             .0,
     )
+}
+
+#[tokio::test]
+async fn peer_history_over_iroh() -> Result<()> {
+    use crate::sync::transports::{SyncTransport, iroh::IrohTransport};
+    let instance = local_instance().await?;
+    let sync = Sync::new(instance.clone()).await?;
+    let handler = SyncHandlerImpl::new(instance.clone(), sync.sync_tree_root_id().clone());
+    let local = || IrohTransport::builder().loopback_for_tests(0).build();
+    let server = local()?;
+    let reader = local()?;
+    server.start_server(std::sync::Arc::new(handler)).await?;
+    let address = Address {
+        transport_type: "iroh".into(),
+        address: server.get_server_address()?,
+    };
+    let key = PrivateKey::generate();
+    for (count, size) in [(48, 24 * 1024), (1, 160 * 1024)] {
+        // The reader has only a genesis Read grant, not the writer or device key.
+        let db =
+            Database::create_with_init(&instance, PrivateKey::generate(), Doc::new(), async |tx| {
+                tx.get_settings()?
+                    .set_auth_key(
+                        &key.public_key(),
+                        crate::auth::AuthKey::active(None, Permission::Read),
+                    )
+                    .await
+            })
+            .await?;
+        let tree = db.root_id();
+        let policy = sync.sync_tree();
+        set_policy(
+            policy,
+            &policy.snapshot().await?,
+            tree,
+            &SyncSettings::enabled(),
+        )
+        .await?;
+        let value = "a".repeat(size);
+        for n in 0..count {
+            append(&db, &db.snapshot().await?, &format!("{n}{value}")).await?;
+        }
+        let cut = db.snapshot().await?;
+        let native = crate::sync::history::verified_entries(&instance, tree, &cut).await?;
+        assert_eq!(native.len(), count + 1);
+        let expected = native
+            .iter()
+            .map(|e| Ok((e.id(), e.canonical_bytes()?)))
+            .collect::<Result<Vec<_>>>()?;
+        if count > 1 {
+            assert!(expected.iter().all(|(_, b)| b.len() < 32 * 1024));
+            assert!(expected.iter().map(|(_, b)| b.len()).sum::<usize>() > 1024 * 1024);
+        } else {
+            assert!(expected[1].1.len() > 32 * 1024);
+        }
+        let denied = async |proof: &HistoryRequest| {
+            let err = reader
+                .read_main_history(&address, proof, async |_, _, _| panic!("denied output"))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::Sync(e) if matches!(*e, SyncError::PermissionDenied(_))));
+        };
+        denied(&request(&instance, tree, &PrivateKey::generate())).await;
+        denied(&HistoryRequest::sign(
+            &key,
+            &PublicKey::random(),
+            tree,
+            instance.clock().now_millis(),
+        )?)
+        .await;
+        let proof = request(&instance, tree, &key);
+        let mut received = 0;
+        let completed = reader
+            .read_main_history(&address, &proof, async |pinned, id, bytes| {
+                assert_eq!(pinned, &cut);
+                assert_eq!(&(id.clone(), bytes), &expected[received]);
+                if received == 0 {
+                    append(&db, pinned, "after pin").await?;
+                }
+                received += 1;
+                Ok(())
+            })
+            .await?;
+        assert_eq!(completed, cut);
+        assert_eq!(received, expected.len());
+        assert_ne!(db.snapshot().await?, cut);
+        denied(&proof).await;
+    }
+    server.stop_server().await
 }
 
 #[tokio::test]
@@ -326,7 +397,7 @@ async fn peer_history_stalled_root_does_not_read_ahead() -> Result<()> {
     let db = Database::create(&instance, key.clone(), Doc::new()).await?;
     let tree = db.root_id();
     let limits = ROOT_ONLY;
-    let denied = async |req: SyncTreeRequest| {
+    let denied = async |req: HistoryRequest| {
         assert!(
             handler
                 .serve_main_history(&req, limits, async |_, _, _| panic!("unauthorized output"))
@@ -352,9 +423,16 @@ async fn peer_history_stalled_root_does_not_read_ahead() -> Result<()> {
     )
     .await?;
     denied(request(&instance, tree, &PrivateKey::generate())).await;
-    let mut dependency = request(&instance, tree, &key);
-    dependency.dependency_path.push(tree.clone());
-    denied(dependency).await;
+    let mut wrong_domain = request(&instance, tree, &key);
+    wrong_domain.auth = SyncRequestAuth::sign(
+        &key,
+        &instance.id(),
+        tree,
+        &Snapshot::EMPTY,
+        &[],
+        instance.clock().now_millis(),
+    );
+    denied(wrong_domain).await;
     // Exceed the old whole-response ceiling while admitting only the root.
     let payload = "x".repeat(48 * 1024);
     for i in 0..24 {

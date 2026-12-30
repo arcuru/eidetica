@@ -16,6 +16,63 @@ use crate::{
     snapshot::Snapshot,
 };
 
+/// One current, main-only History read. Not a bootstrap or membership proof.
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryRequest {
+    pub(super) tree_id: ID,
+    pub(super) auth: SyncRequestAuth,
+}
+
+impl HistoryRequest {
+    /// Sign for a known serving instance. Issue a fresh request for every attempt.
+    pub fn sign(
+        key: &PrivateKey,
+        peer: &PublicKey,
+        tree_id: &ID,
+        timestamp_ms: u64,
+    ) -> Result<Self, AuthError> {
+        let mut nonce = vec![0; CHALLENGE_SIZE];
+        getrandom::fill(&mut nonce).map_err(|_| AuthError::SigningFailed)?;
+        let signature = key.try_sign(&Self::message(peer, tree_id, timestamp_ms, &nonce))?;
+        Ok(Self {
+            tree_id: tree_id.clone(),
+            auth: SyncRequestAuth {
+                key: key.public_key(),
+                timestamp_ms,
+                nonce,
+                signature,
+                membership: false,
+            },
+        })
+    }
+
+    fn message(peer: &PublicKey, tree: &ID, timestamp: u64, nonce: &[u8]) -> Vec<u8> {
+        let mut bytes = b"eidetica/sync/main-history/v1".to_vec();
+        for field in [peer.to_string(), tree.to_string()] {
+            bytes.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            bytes.extend_from_slice(field.as_bytes());
+        }
+        bytes.extend_from_slice(&timestamp.to_be_bytes());
+        bytes.extend_from_slice(nonce);
+        bytes
+    }
+
+    pub(super) fn verify(&self, peer: &PublicKey) -> Result<(), AuthError> {
+        let auth = &self.auth;
+        if auth.membership || auth.nonce.len() != CHALLENGE_SIZE {
+            return Err(AuthError::InvalidAuthConfiguration {
+                reason: "invalid history proof".into(),
+            });
+        }
+        verify_challenge_response(
+            Self::message(peer, &self.tree_id, auth.timestamp_ms, &auth.nonce),
+            &auth.signature,
+            &auth.key,
+        )
+    }
+}
+
 /// Handshake request sent when establishing a peer connection.
 #[allow(clippy::large_enum_variant)]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
