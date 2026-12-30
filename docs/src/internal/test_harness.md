@@ -74,8 +74,9 @@ with a diagnostic naming the offending peer and entry:
   captured from the test's own writes) survive everywhere.
 - `assert_all_signed(peer, &tree)` — no unsigned or malformed-signature entry
   entered a converged state.
-- `assert_all_verified(peer, &tree)` — forward-looking: only meaningful once sync
-  runs a per-entry verification pass on ingest (see the method's doc comment).
+- `assert_all_verified(peer, &tree)` — every held entry is locally `Verified`.
+  Use with membership checks for complete, valid histories after sync settles
+  and before any peer's ordinary read can verify pending entries.
 
 ## Controllable transport: `SimTransport`
 
@@ -134,11 +135,11 @@ nothing reads the clock or a real RNG.
   link and drain via retry-queue flushes alone (no reconciling `exchange`), and
   assert the cluster reconverges. Writes-under-fault are asserted non-zero.
 
-Retry-only convergence holds despite cross-peer orphans because a push carries
-only its committed entries, not their ancestors — so a peer may receive a child
-before its parent. The receiver stores it regardless, and tip reconciliation
-completes once the parent arrives. That order-independence (proven by the delivery
-fuzzer) is exactly what lets arbitrarily-late, retry-driven delivery still land.
+The first on-commit sync queues the tree's `Verified` ancestry for that peer;
+later pushes queue changes since the per-peer cursor. Pushes can still arrive
+child-before-parent. New remote entries start `Unverified` and are checked on
+ingest. A missing parent alone leaves an entry `Unverified`, not `Failed`, so
+verification can settle when the parent arrives.
 
 ## Run a seeded workload by hand
 

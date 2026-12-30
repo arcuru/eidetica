@@ -5,7 +5,8 @@
 //! still converge if the network reorders entry pushes?". Here the test owns the
 //! wire — it captures every push and releases them child-before-parent — then
 //! asserts not just tip-set equality but the stronger full-history invariants
-//! ([`Cluster::assert_no_lost_entries`], [`assert_all_present`], `assert_all_signed`).
+//! ([`Cluster::assert_no_lost_entries`], [`assert_all_present`], `assert_all_signed`,
+//! `assert_all_verified`).
 //!
 //! [`assert_all_present`]: eidetica::Cluster::assert_all_present
 
@@ -21,7 +22,8 @@ use super::helpers::{cluster_get, cluster_put, cluster_shared_database};
 /// Peer 0 makes two causally-ordered writes that fan out to peers 1 and 2 over
 /// auto-sync. Every push is captured and then delivered in reverse send order,
 /// so each receiver sees the second write before the first. The cluster must
-/// still converge, lose no entries, and hold every write everywhere — signed.
+/// still converge, lose no entries, and hold every write everywhere, signed
+/// and verified before read-back.
 #[tokio::test]
 async fn test_reordered_delivery_converges_with_invariants() {
     let fabric = SimNetwork::new();
@@ -75,6 +77,7 @@ async fn test_reordered_delivery_converges_with_invariants() {
     net.assert_all_present(&all, &room, &written).await.unwrap();
     for &p in &all {
         net.assert_all_signed(p, &room).await.unwrap();
+        net.assert_all_verified(p, &room).await.unwrap();
     }
 
     // And the data is actually readable on the peers that received it reordered.
