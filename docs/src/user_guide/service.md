@@ -67,6 +67,10 @@ serves only authenticated Capture through `eidetica::service::read_v1::ReadClien
 on the protected Unix socket selected by `--socket` or the usual default.
 Capture requires a caller-held database key with Read permission and returns a
 Verified cut, not Store contents. The socket offers no login or writes.
+`ReadClient::advertised_read_operations()` reports only `capture` on this
+socket, even when HTTP peer sync is enabled. These tags describe operations,
+not database permissions. Older revision-1 daemons return no tags and still
+support Capture.
 `--read-v1` alone starts no network listener. It cannot be combined with
 `--dashboard`, `--http-sync-bind`, or `--sync-ticket`.
 

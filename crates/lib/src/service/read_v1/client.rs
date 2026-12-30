@@ -34,6 +34,7 @@ const STREAM_WINDOW: u32 = wire::MESSAGE_BYTES as u32;
 pub struct ReadClient {
     rpc: ReadsClient<framing::CheckedChannel>,
     producer: [u8; 16],
+    read_operations: Vec<String>,
 }
 
 impl ReadClient {
@@ -76,7 +77,17 @@ impl ReadClient {
             .producer
             .try_into()
             .map_err(|_| ReadError::InvalidData("bad producer identity"))?;
-        Ok(Self { rpc, producer })
+        Ok(Self {
+            rpc,
+            producer,
+            read_operations: capabilities.read_operations,
+        })
+    }
+
+    /// Operation tags advertised on this socket, not grants for a database.
+    /// Older revision-1 servers support Capture but advertise no tags.
+    pub fn advertised_read_operations(&self) -> &[String] {
+        &self.read_operations
     }
 
     /// Acquire one Verified database-root cut. Current Read is required.

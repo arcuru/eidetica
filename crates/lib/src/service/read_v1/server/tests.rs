@@ -49,6 +49,49 @@ struct Call {
     admitted: Arc<AtomicUsize>,
 }
 
+#[tokio::test]
+async fn disabled_capture_never_reaches_admission() {
+    let (instance, _) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("v1-admin"),
+    )
+    .await
+    .unwrap();
+    let owner = key();
+    let db = Database::create(&instance, owner.clone(), Doc::new())
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let admitted = Arc::new(AtomicUsize::new(0));
+    let count = admitted.clone();
+    // Exercise a disabled known operation without exposing a new daemon mode.
+    let profile = ReadProfile { operations: &[] };
+    let server = ReadServer::bind_with_profile(instance, &path, profile)
+        .await
+        .unwrap()
+        .with_state_admission(Arc::new(move |_, _| {
+            count.fetch_add(1, Ordering::Relaxed);
+            true
+        }));
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    let client = crate::service::read_v1::ReadClient::connect(&path)
+        .await
+        .unwrap();
+    assert!(client.advertised_read_operations().is_empty());
+    let result = client.capture(&owner, db.root_id()).await;
+    drop(client);
+    drop(stop);
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result, Err(ReadError::Unsupported)), "{result:?}");
+    assert_eq!(admitted.load(Ordering::Relaxed), 0);
+}
+
 async fn challenged() -> Call {
     let (instance, _) = Instance::create_backend(
         Box::new(InMemory::new()),
@@ -69,6 +112,7 @@ async fn challenge(instance: Instance, accept: bool) -> Call {
     let admitted = Arc::new(AtomicUsize::new(0));
     let count = admitted.clone();
     let service = ReadService {
+        profile: ReadProfile::CAPTURE_ONLY,
         instance,
         producer: [1; 16],
         reads: Arc::new(Semaphore::new(ACTIVE_READS)),

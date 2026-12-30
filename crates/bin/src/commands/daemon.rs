@@ -298,12 +298,14 @@ async fn run_read_v1(
     socket_path: &std::path::Path,
     args: &DaemonArgs,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use eidetica::service::read_v1::ReadServer;
+    use eidetica::service::read_v1::{ReadProfile, ReadServer};
     use tokio::task::JoinSet;
 
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
-    let server = ReadServer::bind(instance.clone(), socket_path).await?;
+    let server =
+        ReadServer::bind_with_profile(instance.clone(), socket_path, ReadProfile::CAPTURE_ONLY)
+            .await?;
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(());
     let mut listeners = JoinSet::new();
     if let Some(bind) = args.read_v1_peer_bind {
