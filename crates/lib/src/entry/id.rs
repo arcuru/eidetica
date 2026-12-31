@@ -319,6 +319,23 @@ mod tests {
         assert!(id1 != id2);
     }
 
+    /// Known failing: demonstrates that `Eq` and `Ord` disagree for the same ID.
+    ///
+    /// `Ord` must agree with `Eq`: IDs that compare equal must order as
+    /// `Equal`. This currently fails because `Ord` delegates to the CID's
+    /// derived ordering, which also compares the unused tail of the multihash
+    /// digest buffer, while equality only compares the digest itself.
+    #[test]
+    fn test_equal_ids_compare_equal() {
+        let hash = cid::multihash::Multihash::wrap(0x00, b"ab").unwrap();
+        // Truncation retains the unused digest byte; parsing the CID does not.
+        let imported = ID::from(Cid::new_v1(RAW_CODEC, hash.truncate(1)));
+        let parsed = ID::parse(&imported.to_string()).unwrap();
+
+        assert_eq!(imported, parsed);
+        assert_eq!(imported.cmp(&parsed), std::cmp::Ordering::Equal);
+    }
+
     #[test]
     fn test_parse_invalid() {
         // Invalid CID string
