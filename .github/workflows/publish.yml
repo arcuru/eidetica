@@ -143,7 +143,7 @@ jobs:
 
       - name: Install Bencher CLI
         if: inputs.dev
-        uses: bencherdev/bencher@c1af422ce465c0caec8070ec00e1966ba24c0ef1 # v0.6.19
+        uses: bencherdev/bencher@b3564a105cc070289444e43ff89d9f2350bdcfa8 # v0.6.24
 
       - name: Track artifact sizes
         if: inputs.dev
@@ -358,7 +358,7 @@ jobs:
 
       - name: Update Docker Hub description
         if: github.event_name == 'release'
-        uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5
+        uses: peter-evans/dockerhub-description@19aa72802ae6730a0c3106ae5a7927a91d2177d4 # v5.0.1
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}

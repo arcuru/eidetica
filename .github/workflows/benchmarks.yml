@@ -25,7 +25,7 @@ jobs:
         uses: $/.github/actions/setup-nix
 
       - name: Install Bencher CLI
-        uses: bencherdev/bencher@c1af422ce465c0caec8070ec00e1966ba24c0ef1 # v0.6.19
+        uses: bencherdev/bencher@b3564a105cc070289444e43ff89d9f2350bdcfa8 # v0.6.24
         with:
           version: "0.6.19"
 
