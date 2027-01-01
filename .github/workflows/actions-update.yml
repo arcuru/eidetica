@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   actions-update:
-    uses: arcuru/actions/.github/workflows/actions-update.yml@3cee03dd694bcbfe4a64ae899f4b9a7cbdfe357c # v0.5.0
+    uses: arcuru/actions/.github/workflows/actions-update.yml@7de91c34b315799ff3b9948a140c42ff8e7b7310 # v0.5.2
     with:
       hold-days: ${{ inputs.hold_days || '7' }}
       runs-on: ubicloud-standard-2
